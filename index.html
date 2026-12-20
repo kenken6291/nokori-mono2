@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700;900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=3.0.1">
+  <link rel="stylesheet" href="style.css?v=3.1.0">
 </head>
 <body>
 
@@ -148,6 +148,10 @@
           <input id="ing-input" type="text" placeholder="例：キャベツ、ちくわ" autocomplete="off" enterkeyhint="done" maxlength="60" data-voice="ingredients">
           <button id="ing-add" type="button" class="btn btn-ink">追加</button>
         </div>
+        <label class="btn btn-outline btn-block fridge-photo">
+          <input type="file" accept="image/*" multiple class="sr-only" id="fridge-photo">
+          <span>📷 冷蔵庫・食材の写真から登録</span>
+        </label>
 
         <div class="quick">
           <p class="quick-label">よく余るもの</p>
@@ -305,6 +309,7 @@
       </div>
       <div class="recipes-tools">
         <button type="button" class="btn-link" data-x="share-manage">公開の管理（一覧で公開・非公開を変える）</button>
+        <button type="button" class="btn-link" data-x="photo-bulk">📷 写真をまとめて登録（Excel）</button>
       </div>
       <div class="field recipe-search">
         <label for="recipe-search" class="sr-only">レシピを探す</label>
@@ -505,8 +510,8 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- config.js（GASのURLなど）→ app.js の順に読み込む。更新したら ?v= の数字を上げるとキャッシュが切り替わる -->
-  <script src="config.js?v=3.0.1"></script>
-  <script src="app.js?v=3.0.1"></script>
-  <script src="ext.js?v=3.0.1"></script>
+  <script src="config.js?v=3.1.0"></script>
+  <script src="app.js?v=3.1.0"></script>
+  <script src="ext.js?v=3.1.0"></script>
 </body>
 </html>

@@ -12,6 +12,7 @@
  *           公開範囲（非公開・一般公開・会員に公開・指定した会員に公開）と公開相手のグループ / みんなのレシピ
  *           料理イベント（写真から読み取り） / Gemini TTS 読み上げ / ネットのレシピ自動収集（1日100件・合計2000件まで）
  *           Gemini APIキー3本の自動切り替え / AIモード（自動・Helium・Neon・Carbon）と思考レベル
+ *           v3.1: 冷蔵庫などの写真から残り物を登録 / 写真一覧とExcelでレシピの写真をまとめて登録
  *
  * ※ コードを変更したら「デプロイを管理」→ 鉛筆アイコン → バージョン「新バージョン」で再デプロイ。
  *    （保存しただけでは公開中のURLに反映されません）
@@ -19,8 +20,8 @@
 
 const APP_NAME = 'のこりものレシピ';
 // バージョン（app.js の APP_VERSION とそろえる。設定画面で両方を表示し、違えば警告します）
-const SERVER_VERSION = '3.0.1';
-const SERVER_BUILD_DATE = '2026-12-20';
+const SERVER_VERSION = '3.1.0';
+const SERVER_BUILD_DATE = '2026-12-21';
 
 const SHEET_USERS = 'users';
 const SHEET_RECIPES = 'recipes';
@@ -29,6 +30,9 @@ const SHEET_MENUS = 'menus';
 const SHEET_GROUPS = 'groups';
 const SHEET_EVENTS = 'events';
 const SHEET_CRAWL = 'crawl_log';
+const SHEET_PHOTOS = 'photos';
+const PHOTO_HEADERS = ['id', 'userId', 'no', 'fileName', 'fileId', 'thumb', 'usedCount', 'createdAt'];
+const MAX_PHOTOS_PER_USER = 300;
 const USER_HEADERS = [
   'id', 'email', 'nickname', 'passwordHash', 'salt', 'status',
   'mustChangePassword', 'failCount', 'lockedUntil', 'tokenVersion',
@@ -66,6 +70,7 @@ HEADERS_BY_SHEET[SHEET_MENUS] = MENU_HEADERS;
 HEADERS_BY_SHEET[SHEET_GROUPS] = GROUP_HEADERS;
 HEADERS_BY_SHEET[SHEET_EVENTS] = EVENT_HEADERS;
 HEADERS_BY_SHEET[SHEET_CRAWL] = CRAWL_HEADERS;
+HEADERS_BY_SHEET[SHEET_PHOTOS] = PHOTO_HEADERS;
 
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // ログイン有効期限: 7日
 const MAX_LOGIN_FAIL = 5;                      // 連続失敗でロック
@@ -184,7 +189,13 @@ function doPost(e) {
     // ---- v3: 読み上げ・ゆかりの地 ----
     tts: tts_,
     dishPlace: dishPlace_,
-    crawlStatus: crawlStatus_
+    crawlStatus: crawlStatus_,
+    // ---- v3.1 ----
+    detectFridge: detectFridge_,
+    listPhotos: listPhotos_,
+    uploadPhotos: uploadPhotos_,
+    deletePhotos: deletePhotos_,
+    assignPhotos: assignPhotos_
   };
 
   const handler = routes[req.action];
@@ -2396,6 +2407,7 @@ function setup() {
   ensureSheet_(ss, SHEET_GROUPS, GROUP_HEADERS);
   ensureSheet_(ss, SHEET_EVENTS, EVENT_HEADERS);
   ensureSheet_(ss, SHEET_CRAWL, CRAWL_HEADERS);
+  ensureSheet_(ss, SHEET_PHOTOS, PHOTO_HEADERS);
   ss.getSheets().forEach(function (sh) {
     const n = sh.getName();
     if ((n === 'シート1' || n === 'Sheet1') && sh.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(sh);
@@ -2411,6 +2423,7 @@ function setup() {
   subFolder_('menus');
   subFolder_('events');
   subFolder_('tts');
+  subFolder_('photos');
 
   Logger.log('スプレッドシート: ' + ss.getUrl());
   Logger.log('Driveフォルダ: https://drive.google.com/drive/folders/' + p.getProperty('FOLDER_ID'));
@@ -2719,7 +2732,7 @@ function myShareList_(req) {
   return {
     recipes: pick(SHEET_RECIPES, function (o) {
       return { id: String(o.id), title: String(o.title), source: String(o.source || 'ai'), visibility: normVisibility_(o.visibility),
-        shareTo: parseShareTo_(o.shareToJson), sortKey: toIso_(o.createdAt), date: toIso_(o.createdAt) };
+        shareTo: parseShareTo_(o.shareToJson), sortKey: toIso_(o.createdAt), date: toIso_(o.createdAt), hasImage: !!o.imageFileId };
     }),
     menus: pick(SHEET_MENUS, function (o) {
       return { id: String(o.id), title: String(o.title), visibility: normVisibility_(o.visibility),
@@ -3406,4 +3419,219 @@ function testTts() {
     try { msg = JSON.parse(res.getContentText()).error.message || ''; } catch (e) { /* noop */ }
     Logger.log((code === 200 ? '✅ ' : '❌ ') + m + (code === 200 ? '' : ' … ' + code + ' ' + msg.slice(0, 120)));
   });
+}
+
+/* =========================================================
+ * v3.1: 冷蔵庫・食材の写真から残り物を読み取る（登録は画面で確認してから）
+ * ======================================================= */
+
+const FRIDGE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    items: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          name: { type: 'STRING' },
+          kind: { type: 'STRING', enum: ['食材', '調味料'] },
+          amount: { type: 'STRING' },
+          note: { type: 'STRING' },
+          confidence: { type: 'STRING', enum: ['高', '中', '低'] }
+        },
+        required: ['name', 'kind', 'amount', 'note', 'confidence']
+      }
+    }
+  },
+  required: ['items']
+};
+
+function detectFridge_(req) {
+  const s = requireUser_(req);
+  const images = (Array.isArray(req.images) ? req.images : [req.image]).filter(Boolean).slice(0, 4);
+  if (!images.length) fail_('写真を選んでください');
+  checkRateLimit_(String(s.user.id), { bucket: 'imp' });
+  const parts = images.map(function (d) {
+    const img = parseDataUrl_(d);
+    return { inlineData: { mimeType: img.mime, data: Utilities.base64Encode(img.bytes) } };
+  });
+  parts.push({ text: [
+    'これは冷蔵庫・野菜室・食品棚・買い物袋・テーブルの上などの写真です。写っている食材を見つけてください。',
+    '- name は日本の家庭でふつうに使う名前（例：「キャベツ」「豚こま肉」「卵」「ちくわ」「牛乳」）。商品名やメーカー名ではなく食材名で',
+    '- パッケージの文字が読めるときは、それを手がかりに中身を判断する',
+    '- 同じ食材は1つにまとめる。amount は見えるおおよその量（例：「1/2個」「3本」「1パック」）。分からなければ空文字',
+    '- 醤油・マヨネーズ・ケチャップなどの調味料は kind を「調味料」に。それ以外の食べ物は「食材」',
+    '- note は「しなびかけ」「使いかけ」など気づいたこと（なければ空文字）',
+    '- はっきり見えないものは confidence を「低」にする。容器だけで中身が分からないものは入れない',
+    '- 食べ物が写っていなければ items は空の配列'
+  ].join('\n') });
+  const out = callGemini_(parts, FRIDGE_SCHEMA) || {};
+  const seen = {};
+  const items = (out.items || []).map(function (x) {
+    return {
+      name: cleanText_(x.name, 30), kind: x.kind === '調味料' ? '調味料' : '食材',
+      amount: cleanText_(x.amount, 20), note: cleanText_(x.note, 40),
+      confidence: ['高', '中', '低'].indexOf(x.confidence) >= 0 ? x.confidence : '中'
+    };
+  }).filter(function (x) {
+    if (!x.name || seen[x.name]) return false;
+    seen[x.name] = true;
+    return true;
+  }).slice(0, 60);
+  if (!items.length) fail_('写真から食材を見つけられませんでした。明るい場所で、食材がよく見えるように撮ってください');
+  return { items: items };
+}
+
+/* =========================================================
+ * v3.1: 写真一覧（レシピに付ける写真の置き場）と、Excelでのまとめて登録
+ *   1) 写真一覧に写真を入れる（番号 P001… が付く）
+ *   2) 画面でレシピ一覧と写真一覧をExcelに出力し、「写真番号」の欄に番号を書く
+ *   3) そのExcelを取り込むと assignPhotos でレシピに写真が付く（写真はコピーして付けるので、一覧の写真は何度でも使える）
+ * ======================================================= */
+
+function photoNo_(n) { return 'P' + ('000' + n).slice(-3); }
+
+function photoItem_(o) {
+  return {
+    id: String(o.id), no: photoNo_(Number(o.no) || 0), fileName: String(o.fileName || ''),
+    thumb: String(o.thumb || ''), usedCount: Number(o.usedCount) || 0, createdAt: toIso_(o.createdAt)
+  };
+}
+
+function listPhotos_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const t = table_(SHEET_PHOTOS);
+  return {
+    photos: t.rows.filter(function (r) { return String(r[t.idx.userId]) === uid; })
+      .map(function (r) { return photoItem_(obj_(t, r)); })
+      .sort(function (a, b) { return a.no < b.no ? -1 : 1; })
+  };
+}
+
+/** photos: [{ name, image(dataURL), thumb(dataURL・小さい) }]（1回10枚まで） */
+function uploadPhotos_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const list = (Array.isArray(req.photos) ? req.photos : []).slice(0, 10);
+  if (!list.length) fail_('写真を選んでください');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const t = table_(SHEET_PHOTOS);
+    const mine = t.rows.filter(function (r) { return String(r[t.idx.userId]) === uid; });
+    if (mine.length + list.length > MAX_PHOTOS_PER_USER) fail_('写真一覧は' + MAX_PHOTOS_PER_USER + '枚までです。使い終わった写真を削除してください');
+    let maxNo = 0;
+    mine.forEach(function (r) { maxNo = Math.max(maxNo, Number(r[t.idx.no]) || 0); });
+    const folder = subFolder_('photos');
+    const now = nowIso_();
+    const rows = list.map(function (p) {
+      const img = parseDataUrl_(p.image);
+      const name = cleanText_(p.name, 80) || ('photo.' + img.ext);
+      const file = folder.createFile(Utilities.newBlob(img.bytes, img.mime, uid + '_' + Date.now() + '_' + name));
+      const thumb = /^data:image\/(jpeg|png|webp);base64,/.test(String(p.thumb || '')) && String(p.thumb).length < 45000 ? String(p.thumb) : '';
+      maxNo++;
+      return {
+        id: 'ph_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20), userId: uid, no: maxNo,
+        fileName: name, fileId: file.getId(), thumb: thumb, usedCount: 0, createdAt: now
+      };
+    });
+    appendRows_(t, rows);
+    return { photos: rows.map(photoItem_) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deletePhotos_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const ids = cleanList_(req.ids, 300, 60);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const t = table_(SHEET_PHOTOS);
+    const del = [];
+    t.rows.forEach(function (r, i) {
+      if (String(r[t.idx.userId]) === uid && ids.indexOf(String(r[t.idx.id])) >= 0) del.push(i);
+    });
+    del.reverse().forEach(function (i) {
+      trashFile_(t.rows[i][t.idx.fileId]); // レシピに付けた写真はコピーなので消えない
+      t.sh.deleteRow(i + 2);
+    });
+    return { deleted: del.length };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * pairs: [{ recipeId, photo }]  photo は「P001」のような写真番号、写真ID、または「削除」（写真を外す）
+ * 自分のレシピにだけ付けられる。結果は1件ずつ返す。
+ */
+function assignPhotos_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const pairs = (Array.isArray(req.pairs) ? req.pairs : []).slice(0, 300);
+  if (!pairs.length) fail_('写真を付けるレシピがありません');
+  const pt = table_(SHEET_PHOTOS);
+  const photoBy = {};
+  pt.rows.forEach(function (r, i) {
+    if (String(r[pt.idx.userId]) !== uid) return;
+    const o = obj_(pt, r);
+    o._i = i;
+    photoBy[photoNo_(Number(o.no) || 0)] = o;
+    photoBy[String(o.id)] = o;
+  });
+  const folder = subFolder_('images');
+  const results = [];
+  const started = Date.now();
+  const used = {};
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const t = table_(SHEET_RECIPES);
+    pairs.forEach(function (p) {
+      const rid = cleanText_(p.recipeId, 60);
+      let key = String(p.photo || '').trim().toUpperCase().replace(/^P?(\d{1,3})$/, function (m, d) { return photoNo_(Number(d)); });
+      const res = { recipeId: rid, photo: String(p.photo || ''), ok: false };
+      results.push(res);
+      if (Date.now() - started > 300000) { res.error = '時間切れ（もう一度取り込んでください）'; return; }
+      const i = findRow_(t, 'id', rid);
+      if (i < 0 || String(t.rows[i][t.idx.userId]) !== uid) { res.error = 'レシピが見つかりません'; return; }
+      res.title = String(t.rows[i][t.idx.title]);
+      const oldImage = String(t.rows[i][t.idx.imageFileId] || '');
+      if (/^(削除|なし|×|DELETE)$/i.test(key)) {
+        trashFile_(oldImage);
+        updateRow_(t, i, { imageFileId: '', updatedAt: nowIso_() });
+        res.ok = true; res.removed = true;
+        return;
+      }
+      const ph = photoBy[key] || photoBy[String(p.photo || '').trim()];
+      if (!ph) { res.error = '写真番号「' + res.photo + '」が写真一覧にありません'; return; }
+      try {
+        const copy = DriveApp.getFileById(String(ph.fileId)).makeCopy(rid + '_' + Date.now() + '_' + ph.fileName, folder);
+        try { copy.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (e) { /* getImage で表示 */ }
+        trashFile_(oldImage);
+        updateRow_(t, i, { imageFileId: copy.getId(), updatedAt: nowIso_() });
+        used[ph.id] = (used[ph.id] || 0) + 1;
+        res.ok = true;
+        res.imageUrl = imageUrl_(copy.getId());
+        res.no = photoNo_(Number(ph.no) || 0);
+      } catch (e) {
+        res.error = '写真をコピーできませんでした';
+      }
+    });
+    Object.keys(used).forEach(function (pid) {
+      const ph = photoBy[pid];
+      updateRow_(pt, ph._i, { usedCount: (Number(ph.usedCount) || 0) + used[pid] });
+    });
+  } finally {
+    lock.releaseLock();
+  }
+  return {
+    results: results,
+    okCount: results.filter(function (r) { return r.ok; }).length,
+    ngCount: results.filter(function (r) { return !r.ok; }).length
+  };
 }

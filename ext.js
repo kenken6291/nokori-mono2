@@ -1094,6 +1094,8 @@ function showGuide() {
         <ol><li>「冷蔵庫にあるもの」に食材を入れます（「、」で区切ると一度に入ります。🎤で声でも入れられます）</li>
         <li>家にある調味料・調理時間・ジャンル・人数を選びます</li>
         <li>「レシピを考えてもらう」を押すと、AIが3品提案します。料理を押すと作り方が開きます</li></ol></section>
+      <section><h3>📷 写真から残り物を登録</h3>
+        <p>「つくる」の「冷蔵庫・食材の写真から登録」で、冷蔵庫や野菜室、買ってきた食材の写真（4枚まで）を選ぶと、AIが食材を見つけます。チェックを入れて「冷蔵庫に入れる」を押すと登録されます。名前は直せます。</p></section>
       <section><h3>🗓️ 献立・買い物リスト</h3>
         <ol><li>「献立 → 家族・アレルギー」で食べる人とアレルギーを登録します</li>
         <li>「献立表」で日数と食事を選んで作ります。料理名を押すと作り方を作ります</li>
@@ -1103,6 +1105,11 @@ function showGuide() {
       <section><h3>📖 レシピ</h3>
         <p>作ったレシピ・取り込んだレシピが並びます。「みんなの」は会員が公開したレシピ、「ネット」は自動で集めたレシピ（材料と出典リンク）です。</p>
         <p>作り方の「▶ 読み上げ」で、手順を1つずつ声で読み上げます（料理中に画面を触らなくてOK）。</p></section>
+      <section><h3>🖼️ 写真をまとめて登録（Excel）</h3>
+        <ol><li>「レシピ → 写真をまとめて登録（Excel）」で、作った料理の写真を写真一覧に入れます（P001… の番号が付きます）</li>
+        <li>「Excelを出力」で、レシピの一覧と写真一覧（写真付き）のExcelができます</li>
+        <li>「レシピ」シートの黄色い「写真番号」欄に、付けたい写真の番号を選ぶか書いて保存します（外すときは「削除」）</li>
+        <li>「書いたExcelを取り込む」で選び、確認して「登録する」を押すと、レシピに写真が付きます</li></ol></section>
       <section><h3>🔐 公開範囲と共有</h3>
         <ul><li><strong>🔒 非公開</strong>：自分だけ（献立・イベント・取り込んだレシピの初期値）</li>
         <li><strong>🌐 一般公開</strong>：ログインしていない人も見られます（自分で作ったレシピの初期値）</li>
@@ -1149,6 +1156,364 @@ function showTerms() {
         <ul><li>メールアドレスはログイン・仮パスワードの送付・公開相手の検索（相手があなたのメールアドレスを知っている場合のみ）に使います。ほかの会員にメールアドレスは表示されません。</li>
         <li>登録したデータは運営者の Google ドライブ・スプレッドシートに保存されます。</li></ul></section>
     </div>`);
+}
+
+/* ========== v3.1 冷蔵庫・食材の写真から残り物を登録 ========== */
+
+async function detectFridgePhotos(files) {
+  const list = Array.from(files || []).slice(0, 4);
+  if (!list.length) return;
+  if (!loggedIn()) { toast('ログインすると使えます', 'error'); return; }
+  const stop = showLoading(['写真の中の食材を探しています…', 'パッケージの文字を読んでいます…', '食材の名前をそろえています…']);
+  try {
+    const images = [];
+    for (const f of list) images.push(await compressImage(f, 1600, 0.85));
+    const d = await api('detectFridge', { images });
+    stop();
+    showDetected(d.items, images);
+  } catch (err) {
+    stop();
+    if (err.code !== 'AUTH') toast(err.message, 'error');
+  }
+}
+
+function showDetected(items, images) {
+  const known = new Set(SEASONINGS);
+  openX(`<h2 class="sheet-title">写真から見つかった食材</h2>
+    <div class="det-photos">${images.map((src) => `<img src="${esc(src)}" alt="">`).join('')}</div>
+    <p class="hint">冷蔵庫に入れるものにチェックを入れてください。名前は直せます。<span class="det-low">「低」</span>はAIが自信のないものです。</p>
+    <form id="det-form" class="form" novalidate>
+      <ul class="det-list">${items.map((x, i) => {
+        const inFridge = state.ingredients.includes(x.name);
+        const isSeason = x.kind === '調味料';
+        const checked = !inFridge && !isSeason && x.confidence !== '低';
+        return `<li class="det-row">
+          <input type="checkbox" name="pick" value="${i}"${checked ? ' checked' : ''} aria-label="${esc(x.name)}を選ぶ">
+          <input type="text" name="n${i}" value="${esc(x.name)}" maxlength="30" aria-label="食材の名前">
+          <span class="det-meta">${isSeason ? '調味料' : ''}${x.amount ? ` ${esc(x.amount)}` : ''}${x.note ? ` ・${esc(x.note)}` : ''}
+            ${x.confidence === '低' ? '<span class="det-low"> 自信：低</span>' : ''}${inFridge ? '<span class="det-in"> 登録済み</span>' : ''}</span>
+        </li>`;
+      }).join('')}</ul>
+      ${items.some((x) => x.kind === '調味料') ? '<label class="check"><input type="checkbox" name="season" checked><span>チェックした調味料は「家にある調味料」に入れる（一覧にあるものだけ）</span></label>' : ''}
+      <div class="sheet-actions">
+        <button type="button" class="btn btn-text" data-x="det-all">すべて選ぶ</button>
+        <button type="submit" class="btn btn-primary">冷蔵庫に入れる</button>
+      </div>
+    </form>`);
+  const form = $('#det-form');
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const picked = $$('input[name="pick"]:checked', form).map((c) => {
+      const i = Number(c.value);
+      return { item: items[i], name: (form[`n${i}`].value || '').trim().replace(/[、,]/g, ' ') };
+    }).filter((x) => x.name);
+    if (!picked.length) { formMsg(form, '1つ以上選んでください'); return; }
+    const useSeason = form.season ? form.season.checked : false;
+    const foods = picked.filter((x) => !(useSeason && x.item.kind === '調味料' && known.has(x.name)));
+    const seasons = picked.filter((x) => useSeason && x.item.kind === '調味料' && known.has(x.name));
+    const added = foods.length ? addIngredients(foods.map((x) => x.name).join('、')) : [];
+    if (seasons.length) {
+      seasons.forEach((x) => state.seasonings.add(x.name));
+      state.seasoningsDirty = true;
+      renderSeasonings();
+      savePrefs();
+    }
+    closeX();
+    toast(`冷蔵庫に${added.length}個入れました${seasons.length ? `・調味料を${seasons.length}個追加` : ''}`);
+  });
+}
+
+/* ========== v3.1 写真一覧とExcelでレシピの写真をまとめて登録 ========== */
+
+const PB = { photos: [], recipes: [], pairs: [], loading: false };
+
+function loadExcelJs() {
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  return new Promise((resolve, reject) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+    sc.onload = () => resolve(window.ExcelJS);
+    sc.onerror = () => reject(new Error('Excelの部品を読み込めませんでした。通信状態を確認してください'));
+    document.head.appendChild(sc);
+  });
+}
+
+async function openPhotoBulk() {
+  if (!loggedIn()) return;
+  openX(`<h2 class="sheet-title">📷 写真をまとめて登録（Excel）</h2>
+    <p class="sheet-summary">作った料理の写真をまとめて入れておき、Excelで「どのレシピにどの写真か」を書いて取り込むと、レシピに写真が付きます。</p>
+    <section class="step-box">
+      <h3><span class="step-no">1</span>写真一覧に写真を入れる</h3>
+      <p class="hint">写真には P001・P002… の番号が付きます。一覧の写真は何度でも使えます（レシピにはコピーが付きます）。</p>
+      <label class="btn btn-outline"><input type="file" accept="image/*" multiple class="sr-only" id="pb-upload"><span>写真を選んで追加</span></label>
+      <p class="progress-line" id="pb-progress" hidden></p>
+      <div id="pb-photos" class="photo-grid"><p class="hint">読み込んでいます…</p></div>
+      <button type="button" class="btn btn-danger-text btn-small" data-x="pb-delete">チェックした写真を一覧から削除</button>
+    </section>
+    <section class="step-box">
+      <h3><span class="step-no">2</span>Excelに出力して、写真番号を書く</h3>
+      <div class="segmented" role="radiogroup" aria-label="出力するレシピ">
+        <label class="seg"><input type="radio" name="pbScope" value="noimage" checked><span>写真がないレシピ</span></label>
+        <label class="seg"><input type="radio" name="pbScope" value="all"><span>すべてのレシピ</span></label>
+      </div>
+      <p class="hint">「レシピ」シートの黄色い「写真番号」欄に、写真一覧の番号（例：P003）を選ぶか書きます。写真を外すときは「削除」と書きます。空欄のレシピは変わりません。</p>
+      <button type="button" class="btn btn-primary" data-x="pb-export">Excelを出力</button>
+    </section>
+    <section class="step-box">
+      <h3><span class="step-no">3</span>書いたExcelを取り込む</h3>
+      <label class="btn btn-outline"><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" class="sr-only" id="pb-import"><span>Excelを選ぶ</span></label>
+      <div id="pb-match"></div>
+    </section>`);
+  try {
+    const [ph, sl] = await Promise.all([api('listPhotos'), api('myShareList')]);
+    PB.photos = ph.photos;
+    PB.recipes = sl.recipes;
+    renderPbPhotos();
+  } catch (err) {
+    if (err.code !== 'AUTH') $('#pb-photos').innerHTML = `<p class="hint">${esc(err.message)}</p>`;
+  }
+}
+
+function renderPbPhotos() {
+  const box = $('#pb-photos');
+  if (!box) return;
+  box.innerHTML = PB.photos.length ? PB.photos.map((p) => `<div class="photo-cell">
+      ${p.thumb ? `<img src="${esc(p.thumb)}" alt="${esc(p.no)}">` : '<div style="aspect-ratio:1;display:grid;place-items:center">📷</div>'}
+      <span class="pno">${esc(p.no)}</span>${p.usedCount ? `<span class="pused">${p.usedCount}回</span>` : ''}
+      <label><input type="checkbox" data-pb-del="${esc(p.id)}"><span>${esc(p.fileName)}</span></label>
+    </div>`).join('') : '<p class="hint">まだ写真がありません。</p>';
+}
+
+async function pbUpload(files) {
+  const list = Array.from(files || []);
+  if (!list.length) return;
+  const prog = $('#pb-progress');
+  prog.hidden = false;
+  let done = 0;
+  try {
+    for (let i = 0; i < list.length; i += 5) {
+      const chunk = list.slice(i, i + 5);
+      const photos = [];
+      for (const f of chunk) {
+        prog.textContent = `写真を準備しています… ${done + photos.length + 1} / ${list.length}`;
+        photos.push({ name: f.name, image: await compressImage(f, 1280, 0.82), thumb: await compressImage(f, 200, 0.6) });
+      }
+      prog.textContent = `保存しています… ${done + photos.length} / ${list.length}`;
+      const d = await api('uploadPhotos', { photos });
+      PB.photos = PB.photos.concat(d.photos);
+      done += photos.length;
+      renderPbPhotos();
+    }
+    prog.textContent = `${done}枚を写真一覧に入れました`;
+  } catch (err) {
+    if (err.code !== 'AUTH') { prog.textContent = `${done}枚まで入れました：${err.message}`; toast(err.message, 'error'); }
+  }
+}
+
+async function pbDelete() {
+  const ids = $$('[data-pb-del]:checked').map((c) => c.dataset.pbDel);
+  if (!ids.length) { toast('削除する写真にチェックを入れてください'); return; }
+  if (!confirm(`${ids.length}枚の写真を一覧から削除しますか？\n（レシピに付けた写真は消えません。削除した写真の番号は使えなくなります）`)) return;
+  try {
+    await api('deletePhotos', { ids });
+    PB.photos = PB.photos.filter((p) => !ids.includes(p.id));
+    renderPbPhotos();
+    toast(`${ids.length}枚を削除しました`);
+  } catch (err) { if (err.code !== 'AUTH') toast(err.message, 'error'); }
+}
+
+async function pbExport() {
+  const scopeEl = $('input[name="pbScope"]:checked');
+  const scope = scopeEl ? scopeEl.value : 'noimage';
+  const recipes = PB.recipes.filter((r) => scope === 'all' || !r.hasImage);
+  if (!recipes.length) { toast(scope === 'all' ? 'レシピがありません' : '写真がないレシピはありません'); return; }
+  if (!PB.photos.length && !confirm('写真一覧が空です。このまま出力しますか？（先に写真を入れると番号を選べます）')) return;
+  const stop = showLoading(['Excelを作っています…']);
+  try {
+    const ExcelJS = await loadExcelJs();
+    const wb = new ExcelJS.Workbook();
+    wb.creator = 'のこりものレシピ';
+    const head = { bold: true, color: { argb: 'FFFFFFFF' } };
+    const headFill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF3F8467' } };
+
+    const ws = wb.addWorksheet('レシピ', { views: [{ state: 'frozen', ySplit: 1 }] });
+    ws.columns = [
+      { header: 'No', key: 'no', width: 6 },
+      { header: '料理名', key: 'title', width: 38 },
+      { header: '作成日', key: 'date', width: 12 },
+      { header: '今の写真', key: 'has', width: 10 },
+      { header: '写真番号（ここに記入）', key: 'photo', width: 22 },
+      { header: 'レシピID（変更しないでください）', key: 'id', width: 34 },
+    ];
+    recipes.forEach((r, i) => ws.addRow({ no: i + 1, title: r.title, date: (r.date || '').slice(0, 10), has: r.hasImage ? 'あり' : 'なし', photo: '', id: r.id }));
+    ws.getRow(1).eachCell((c) => { c.font = head; c.fill = headFill; c.alignment = { vertical: 'middle', wrapText: true }; });
+    ws.getRow(1).height = 30;
+    const lastPhotoRow = Math.max(2, PB.photos.length + 1);
+    for (let r = 2; r <= recipes.length + 1; r++) {
+      const c = ws.getCell(`E${r}`);
+      c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFF4C2' } };
+      c.dataValidation = {
+        type: 'list', allowBlank: true, formulae: [`'写真一覧'!$A$2:$A$${lastPhotoRow}`],
+        showErrorMessage: false, showInputMessage: true, promptTitle: '写真番号', prompt: '写真一覧の番号（例：P003）。外すときは「削除」',
+      };
+      ws.getCell(`F${r}`).font = { color: { argb: 'FF888888' }, size: 9 };
+    }
+
+    const wp = wb.addWorksheet('写真一覧', { views: [{ state: 'frozen', ySplit: 1 }] });
+    wp.columns = [
+      { header: '写真番号', key: 'no', width: 12 },
+      { header: '写真', key: 'img', width: 16 },
+      { header: 'ファイル名', key: 'name', width: 36 },
+      { header: '使った回数', key: 'used', width: 10 },
+    ];
+    wp.getRow(1).eachCell((c) => { c.font = head; c.fill = headFill; });
+    PB.photos.forEach((p, i) => {
+      const row = wp.addRow({ no: p.no, img: '', name: p.fileName, used: p.usedCount });
+      row.height = 66;
+      row.alignment = { vertical: 'middle' };
+      row.getCell(1).font = { bold: true, size: 14 };
+      const m = /^data:image\/(jpeg|png);base64,/.exec(p.thumb || '');
+      if (m) {
+        const id = wb.addImage({ base64: p.thumb, extension: m[1] === 'png' ? 'png' : 'jpeg' });
+        wp.addImage(id, { tl: { col: 1.05, row: i + 1.05 }, ext: { width: 84, height: 84 }, editAs: 'oneCell' });
+      }
+    });
+
+    const wh = wb.addWorksheet('使い方');
+    wh.getColumn(1).width = 90;
+    [
+      '■ 写真をまとめて登録する手順',
+      '1. 「写真一覧」シートで、料理の写真と番号（P001など）を確認します',
+      '2. 「レシピ」シートの黄色い「写真番号」欄に、そのレシピに付けたい写真の番号を選ぶか書きます',
+      '   ・写真を外したいときは「削除」と書きます　・空欄のレシピは変わりません　・同じ写真を何度使ってもかまいません',
+      '3. 保存して、アプリの「写真をまとめて登録 → 3. 書いたExcelを取り込む」で選びます',
+      '※「レシピID」の列は変えないでください。行の並べ替え・削除はかまいません。',
+    ].forEach((t, i) => { const c = wh.getCell(`A${i + 1}`); c.value = t; if (!i) c.font = { bold: true, size: 13 }; });
+
+    const buf = await wb.xlsx.writeBuffer();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+    a.download = `nokorimono-photos-${todayYmd()}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    toast(`${recipes.length}件のレシピをExcelに出力しました`);
+  } catch (err) {
+    toast(err.message || 'Excelを作れませんでした', 'error');
+  } finally {
+    stop();
+  }
+}
+
+function cellText(cell) {
+  if (!cell) return '';
+  const v = cell.value;
+  if (v == null) return '';
+  if (typeof v === 'object') {
+    if (v.richText) return v.richText.map((x) => x.text).join('');
+    if (v.result !== undefined) return String(v.result);
+    if (v.text) return String(v.text);
+  }
+  return String(v);
+}
+
+async function pbImport(file) {
+  if (!file) return;
+  const box = $('#pb-match');
+  box.innerHTML = '<p class="hint">読み込んでいます…</p>';
+  try {
+    const ExcelJS = await loadExcelJs();
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(await file.arrayBuffer());
+    const ws = wb.getWorksheet('レシピ') || wb.worksheets[0];
+    if (!ws) throw new Error('シートが見つかりません');
+    let colId = 0;
+    let colPhoto = 0;
+    ws.getRow(1).eachCell((c, n) => {
+      const t = cellText(c);
+      if (/レシピID/.test(t)) colId = n;
+      if (/写真番号/.test(t)) colPhoto = n;
+    });
+    if (!colId || !colPhoto) throw new Error('「レシピID」と「写真番号」の列が見つかりません。このアプリで出力したExcelを使ってください');
+    const byId = new Map(PB.recipes.map((r) => [r.id, r]));
+    const byNo = new Map(PB.photos.map((p) => [p.no, p]));
+    const pairs = [];
+    ws.eachRow((row, n) => {
+      if (n === 1) return;
+      const id = cellText(row.getCell(colId)).trim();
+      let ph = cellText(row.getCell(colPhoto)).trim().toUpperCase().replace(/^P?(\d{1,3})$/, (m, d) => `P${d.padStart(3, '0')}`);
+      if (!id || !ph) return;
+      if (/^(削除|なし|×|DELETE)$/i.test(ph)) ph = '削除';
+      pairs.push({ recipeId: id, photo: ph, recipe: byId.get(id), p: byNo.get(ph) });
+    });
+    PB.pairs = pairs;
+    if (!pairs.length) { box.innerHTML = '<p class="hint">写真番号が書かれた行がありませんでした。</p>'; return; }
+    const okN = pairs.filter((x) => x.recipe && (x.p || x.photo === '削除')).length;
+    box.innerHTML = `<p class="hint">${pairs.length}件のうち、${okN}件を登録できます。内容を確かめて「登録する」を押してください。</p>
+      <ul class="match-list">${pairs.map((x) => `<li>
+        ${x.p && x.p.thumb ? `<img src="${esc(x.p.thumb)}" alt="">` : `<span class="noimg">${x.photo === '削除' ? '🗑️' : '？'}</span>`}
+        <span class="m-title">${esc(x.recipe ? x.recipe.title : x.recipeId)}</span>
+        <span class="m-no">${esc(x.photo)}</span>
+        ${!x.recipe ? '<span class="m-err">レシピがありません</span>' : (!x.p && x.photo !== '削除') ? '<span class="m-err">写真番号がありません</span>' : ''}
+      </li>`).join('')}</ul>
+      <button type="button" class="btn btn-primary btn-block" data-x="pb-assign" ${okN ? '' : 'disabled'}>${okN}件のレシピに写真を登録する</button>`;
+  } catch (err) {
+    box.innerHTML = `<p class="hint">${esc(err.message || 'Excelを読み込めませんでした')}</p>`;
+  }
+}
+
+async function pbAssign(btn) {
+  const pairs = PB.pairs.filter((x) => x.recipe && (x.p || x.photo === '削除')).map((x) => ({ recipeId: x.recipeId, photo: x.photo }));
+  if (!pairs.length) return;
+  setBusy(btn, true);
+  const results = [];
+  try {
+    for (let i = 0; i < pairs.length; i += 30) {
+      btn.textContent = `登録しています… ${i} / ${pairs.length}`;
+      const d = await api('assignPhotos', { pairs: pairs.slice(i, i + 30) });
+      results.push(...d.results);
+    }
+  } catch (err) {
+    if (err.code !== 'AUTH') toast(err.message, 'error');
+  } finally {
+    setBusy(btn, false);
+  }
+  results.forEach((r) => {
+    if (!r.ok) return;
+    const item = state.recipes.get(r.recipeId);
+    if (item) item.imageUrl = r.removed ? '' : r.imageUrl;
+    const row = PB.recipes.find((x) => x.id === r.recipeId);
+    if (row) row.hasImage = !r.removed;
+    const p = PB.photos.find((x) => x.no === r.no);
+    if (p) p.usedCount++;
+  });
+  renderPbPhotos();
+  const ok = results.filter((r) => r.ok).length;
+  const ng = results.filter((r) => !r.ok);
+  $('#pb-match').innerHTML = `<p class="m-ok">${ok}件のレシピに写真を登録しました${ng.length ? `（${ng.length}件はできませんでした）` : ''}</p>
+    ${ng.length ? `<ul class="match-list">${ng.map((r) => `<li><span class="m-title">${esc(r.title || r.recipeId)}</span><span class="m-err">${esc(r.error || '')}</span></li>`).join('')}</ul>` : ''}`;
+  toast(`${ok}件のレシピに写真を登録しました`);
+  if (state.currentTab === 'recipes') renderRecipes();
+}
+
+function bindPhotoFeatures() {
+  document.addEventListener('change', async (e) => {
+    const t = e.target;
+    if (t.id === 'fridge-photo') { const f = t.files; await detectFridgePhotos(f); t.value = ''; }
+    else if (t.id === 'pb-upload') { await pbUpload(t.files); t.value = ''; }
+    else if (t.id === 'pb-import') { await pbImport(t.files[0]); t.value = ''; }
+  });
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-x]');
+    if (!t) return;
+    const x = t.dataset.x;
+    if (x === 'photo-bulk') openPhotoBulk();
+    else if (x === 'pb-delete') pbDelete();
+    else if (x === 'pb-export') pbExport();
+    else if (x === 'pb-assign') pbAssign(t);
+    else if (x === 'det-all') $$('#det-form input[name="pick"]').forEach((c) => { c.checked = true; });
+  });
 }
 
 /* ========== タブの切り替え（app.js の switchTab から呼ばれる） ========== */
@@ -1324,6 +1689,7 @@ function bindExt() {
 
 function extInit() {
   bindExt();
+  bindPhotoFeatures();
   setupBgVideo();
   attachVoiceButtons();
   const link = readShareParams();

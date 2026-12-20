@@ -1026,3 +1026,34 @@ body:not([data-view="auth"]) .bg-video { display: none; }
 .terms li { margin-bottom: 4px; }
 .thinking { display: grid; grid-template-columns: repeat(3, 1fr); }
 .thinking .seg span { height: 100%; }
+
+/* v3.1：写真から残り物・写真のまとめて登録 */
+.fridge-photo { margin-top: 10px; }
+.recipes-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 16px; }
+.det-list { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+.det-row { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; background: var(--surface); }
+.det-row input[type="checkbox"] { width: 22px; height: 22px; accent-color: var(--mint-deep); flex: none; }
+.det-row input[type="text"] { flex: 1; min-width: 0; font: inherit; padding: 6px 8px; border: 2px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); }
+.det-meta { font-size: 0.75rem; color: var(--muted); white-space: nowrap; }
+.det-low { color: var(--danger); }
+.det-in { color: var(--mint-deep); font-weight: 700; }
+.det-photos { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 10px; }
+.det-photos img { height: 90px; border-radius: 10px; }
+.step-box { border: 2px solid var(--line); border-radius: var(--r-md); padding: 12px 14px; margin: 12px 0; }
+.step-box h3 { margin: 0 0 6px; font-size: 1.02rem; }
+.step-no { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--ink); color: var(--paper); font-size: 0.85rem; margin-right: 6px; }
+.photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; margin: 10px 0; max-height: 360px; overflow-y: auto; }
+.photo-cell { position: relative; border: 2px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--paper); }
+.photo-cell img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; }
+.photo-cell .pno { position: absolute; left: 4px; top: 4px; background: var(--ink); color: var(--paper); font-weight: 900; font-size: 0.75rem; padding: 1px 6px; border-radius: 6px; }
+.photo-cell .pused { position: absolute; right: 4px; top: 4px; background: var(--mint-deep); color: #fff; font-size: 0.68rem; padding: 1px 5px; border-radius: 6px; }
+.photo-cell label { display: flex; align-items: center; gap: 4px; font-size: 0.72rem; padding: 3px 5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.photo-cell:has(input:checked) { border-color: var(--danger); }
+.match-list { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 6px; max-height: 360px; overflow-y: auto; }
+.match-list li { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px; background: var(--surface); }
+.match-list img, .match-list .noimg { width: 52px; height: 52px; border-radius: 8px; object-fit: cover; background: var(--mint); display: grid; place-items: center; flex: none; }
+.match-list .m-title { flex: 1; min-width: 0; font-weight: 700; }
+.match-list .m-no { font-weight: 900; font-size: 0.85rem; }
+.match-list .m-err { color: var(--danger); font-size: 0.8rem; }
+.match-list .m-ok { color: var(--ok); font-size: 0.8rem; font-weight: 700; }
+.progress-line { font-size: 0.88rem; color: var(--muted); }
