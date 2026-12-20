@@ -19,7 +19,7 @@
 
 const APP_NAME = 'のこりものレシピ';
 // バージョン（app.js の APP_VERSION とそろえる。設定画面で両方を表示し、違えば警告します）
-const SERVER_VERSION = '3.0.0';
+const SERVER_VERSION = '3.0.1';
 const SERVER_BUILD_DATE = '2026-12-20';
 
 const SHEET_USERS = 'users';
@@ -79,7 +79,6 @@ const MODEL_OPTIONS = {
   'gemini-4-hydrogen': '4 Hydrogen',
   'gemini-4-neon': '4 Neon',
   'gemini-4-carbon': '4 Carbon',
-  'gemini-4-argon': '4 Argon',
   'gemini-3.8-flash': '3.8 Flash',
   'gemini-3.5-flash': '3.5 Flash'
 };
@@ -239,6 +238,7 @@ function modelForMode_(mode) {
 
 function normalizeModel_(m) {
   m = String(m || 'auto').trim();
+  if (m === 'gemini-4-argon') m = 'gemini-4-carbon'; // Argon は提供終了（Carbon が後継）
   return Object.prototype.hasOwnProperty.call(MODEL_OPTIONS, m) ? m : 'auto';
 }
 
@@ -3388,4 +3388,22 @@ function robotsAllowed_(url) {
     if (new RegExp(pat).test(path) && (!best || r[1].length >= best[1].length)) best = r;
   });
   return !best || best[0] === 'allow';
+}
+
+/** 読み上げ（TTS）のモデルが使えるか確認する（エディタで実行 → ログを見る） */
+function testTts() {
+  const models = [prop_('TTS_MODEL')].concat(TTS_MODEL_CHAIN).filter(Boolean);
+  const key = (geminiKeys_()[0] || {}).key;
+  if (!key) { Logger.log('⚠ GEMINI_API_KEY が未設定です'); return; }
+  models.forEach(function (m) {
+    const res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(m) + ':generateContent', {
+      method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: { 'x-goog-api-key': key },
+      payload: JSON.stringify({ contents: [{ parts: [{ text: 'こんにちは' }] }],
+        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } } } })
+    });
+    const code = res.getResponseCode();
+    let msg = '';
+    try { msg = JSON.parse(res.getContentText()).error.message || ''; } catch (e) { /* noop */ }
+    Logger.log((code === 200 ? '✅ ' : '❌ ') + m + (code === 200 ? '' : ' … ' + code + ' ' + msg.slice(0, 120)));
+  });
 }

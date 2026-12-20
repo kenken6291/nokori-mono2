@@ -5,7 +5,7 @@
 'use strict';
 
 /* ===== バージョン（更新したらここと index.html の ?v= をそろえて上げる） ===== */
-const APP_VERSION = '3.0.0';
+const APP_VERSION = '3.0.1';
 const APP_BUILD_DATE = '2026-12-20';
 
 /* ===== 設定：GASのURLなどは config.js で指定します ===== */
