@@ -1,11 +1,12 @@
 /* のこりものレシピ — app.js（SPA / vanilla JS）
    機能: 会員認証 / 残り物からレシピ提案 / 外部レシピの取り込み（URL・文章・写真・まとめて） / レシピ一覧・お気に入り
-         家族構成とアレルギーチェック / 1週間の献立づくり / 期間を指定した買い物リスト */
+         家族構成とアレルギーチェック / 1週間の献立づくり / 期間を指定した買い物リスト
+   v3 の追加機能（公開範囲・共有・LINE・イベント・読み上げ・音声入力・使い方など）は ext.js にあります */
 'use strict';
 
 /* ===== バージョン（更新したらここと index.html の ?v= をそろえて上げる） ===== */
-const APP_VERSION = '2.2.0';
-const APP_BUILD_DATE = '2026-11-20';
+const APP_VERSION = '3.0.0';
+const APP_BUILD_DATE = '2026-12-20';
 
 /* ===== 設定：GASのURLなどは config.js で指定します ===== */
 const CONFIG = {
@@ -16,20 +17,27 @@ const CONFIG = {
 const SESSION_KEY = 'nokori.session.v1';
 const PREFS_KEY = 'nokori.prefs.v1';
 const FRIDGE_KEY = 'nokori.fridge.v1';
-const MODEL_KEY = 'nokori.aimodel.v1';
+const MODEL_KEY = 'nokori.aimode.v3';
+const THINK_KEY = 'nokori.thinking.v3';
 const MODEL_LAST_KEY = 'nokori.aimodel.last.v1';
 
-/* ===== 選べるGeminiモデル（Code.gs の MODEL_OPTIONS とそろえる） ===== */
+/* ===== AIのモード（Geminiアプリのモード一覧と同じ。Code.gs の MODE_OPTIONS とそろえる） ===== */
 const AI_MODELS = [
-  { id: 'auto', name: '自動モード（汎用の最新）', desc: '迷ったらこれ。使えるモデルを自動で選びます' },
-  { id: 'gemini-4-hydrogen', name: '4 Hydrogen', desc: '日々の暮らしをサポート（速くて手軽）' },
-  { id: 'gemini-4-neon', name: '4 Neon', desc: 'Deeper analysis' },
-  { id: 'gemini-4-carbon', name: '4 Carbon', desc: 'Code & complex work（じっくり・時間がかかります）' },
-  { id: 'gemini-4-argon', name: '4 Argon', desc: '高性能（時間がかかります）' },
-  { id: 'gemini-3.8-flash', name: '3.8 Flash', desc: 'これまでの標準モデル' },
-  { id: 'gemini-3.5-flash', name: '3.5 Flash', desc: '軽くて速い' },
+  { id: 'auto', name: '自動モード', desc: 'ユーザーのニーズに適応。迷ったらこれ' },
+  { id: 'helium', name: '日々の暮らしをサポート', badge: 'New', engine: 'Helium', desc: 'レシピ・献立づくりに最適。速くて手軽' },
+  { id: 'neon', name: '詳細な分析', engine: 'Neon', desc: '栄養や組み合わせをじっくり考えます（少し時間がかかります）' },
+  { id: 'carbon', name: 'コードと複雑な作業', engine: 'Carbon', lock: true, desc: '使えないAPIキーでは自動モードに切り替わります（時間がかかります）' },
 ];
-const SLOW_MODELS = ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-neon'];
+const THINKING_LEVELS = [
+  { id: 'low', name: '低', desc: '高速かつ効率的' },
+  { id: 'standard', name: '標準', desc: 'バランスを取って詳しく' },
+  { id: 'high', name: '高', desc: '徹底的に詳しく' },
+];
+const SLOW_MODELS = ['neon', 'carbon'];
+const MODEL_NAMES = {
+  'gemini-4-helium': 'Helium', 'gemini-4-hydrogen': 'Hydrogen', 'gemini-4-neon': 'Neon', 'gemini-4-carbon': 'Carbon',
+  'gemini-4-argon': 'Argon', 'gemini-3.8-flash': '3.8 Flash', 'gemini-3.5-flash': '3.5 Flash',
+};
 const MAX_INGREDIENTS = 40;
 
 const QUICK_INGREDIENTS = ['卵', '玉ねぎ', 'にんじん', 'キャベツ', 'じゃがいも', '長ねぎ', 'もやし', 'ピーマン', '大根', 'トマト', '豆腐', '豚こま肉', '鶏むね肉', 'ひき肉', 'ベーコン', 'ツナ缶', 'ちくわ', 'ごはん'];
@@ -173,9 +181,10 @@ async function api(action, payload = {}) {
   if (!/^https:\/\/script\.google(usercontent)?\.com\/.+\/exec/.test(CONFIG.GAS_URL)) {
     throw new Error('config.js の GAS_URL が未設定か、形式が正しくありません（…/exec で終わるURLを入れてください）');
   }
-  const aiModel = getAiModel();
-  // じっくり考えるモデルは時間がかかるので、待ち時間を長めにする
-  const timeoutMs = SLOW_MODELS.includes(aiModel) ? Math.max(CONFIG.TIMEOUT_MS, 240000) : CONFIG.TIMEOUT_MS;
+  const aiMode = getAiModel();
+  const thinking = getThinking();
+  // じっくり考えるモードは時間がかかるので、待ち時間を長めにする
+  const timeoutMs = (SLOW_MODELS.includes(aiMode) || thinking === 'high') ? Math.max(CONFIG.TIMEOUT_MS, 240000) : CONFIG.TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res;
@@ -184,7 +193,7 @@ async function api(action, payload = {}) {
       method: 'POST',
       // text/plain にするとプリフライト（OPTIONS）が発生せず、GASでもCORSエラーになりません
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action, token: state.token || undefined, aiModel, ...payload }),
+      body: JSON.stringify({ action, token: state.token || undefined, aiMode, thinking, ...payload }),
       signal: controller.signal,
     });
   } catch (e) {
@@ -227,16 +236,35 @@ function setAiModel(id) {
   try { localStorage.setItem(MODEL_KEY, id); } catch (e) { /* noop */ }
 }
 
-function modelName(id) {
-  const m = AI_MODELS.find((x) => x.id === id);
-  return m ? m.name : id;
+function getThinking() {
+  let t = 'low';
+  try { t = localStorage.getItem(THINK_KEY) || 'low'; } catch (e) { /* noop */ }
+  return THINKING_LEVELS.some((x) => x.id === t) ? t : 'low';
 }
 
-/** 実際に使われたモデルを記録。選んだモデルから切り替わったときはお知らせ */
+function setThinking(id) {
+  try { localStorage.setItem(THINK_KEY, id); } catch (e) { /* noop */ }
+}
+
+/** モードのID（auto/helium…）またはモデル名（gemini-4-helium…）→ 表示名 */
+function modelName(id) {
+  const m = AI_MODELS.find((x) => x.id === id);
+  if (m) return m.engine ? `${m.name}（${m.engine}）` : m.name;
+  return MODEL_NAMES[id] || id;
+}
+
+function thinkingName(id) {
+  const t = THINKING_LEVELS.find((x) => x.id === id);
+  return t ? t.name : id;
+}
+
+/** 実際に使われたモデルを記録。選んだモードから切り替わったときはお知らせ */
 function noteModelUsed(data) {
-  try { localStorage.setItem(MODEL_LAST_KEY, data.modelUsed); } catch (e) { /* noop */ }
+  try { localStorage.setItem(MODEL_LAST_KEY, JSON.stringify({ model: data.modelUsed, key: data.keyUsed || 0 })); } catch (e) { /* noop */ }
   if (data.modelFallback) {
-    toast(`${modelName(getAiModel())} が使えなかったため、${data.modelLabel || modelName(data.modelUsed)} で作成しました`);
+    toast(`${modelName(getAiModel())} が使えなかったため、${modelName(data.modelUsed)} で作成しました`);
+  } else if (data.keyUsed > 1) {
+    toast(`第${data.keyUsed}優先のAPIキーに切り替えて作成しました`);
   }
   renderModelLast();
 }
@@ -248,27 +276,38 @@ function renderModelList() {
   box.innerHTML = AI_MODELS.map((m) => `
     <label class="model-item">
       <input type="radio" name="aiModel" value="${esc(m.id)}"${m.id === cur ? ' checked' : ''}>
-      <span class="model-name">${esc(m.name)}<span class="model-desc">${esc(m.desc)}</span></span>
+      <span class="model-name">${esc(m.name)}${m.badge ? `<em class="model-badge">${esc(m.badge)}</em>` : ''}${m.lock ? ' <span aria-label="鍵マーク">🔒</span>' : ''}${m.engine ? `<b class="model-engine">${esc(m.engine)}</b>` : ''}<span class="model-desc">${esc(m.desc)}</span></span>
     </label>`).join('');
+  const tbox = $('#thinking-list');
+  if (tbox) {
+    const t = getThinking();
+    tbox.innerHTML = THINKING_LEVELS.map((x) => `
+      <label class="seg"><input type="radio" name="thinking" value="${esc(x.id)}"${x.id === t ? ' checked' : ''}><span>${esc(x.name)}<small>${esc(x.desc)}</small></span></label>`).join('');
+  }
   renderModelLast();
 }
 
 function renderModelLast() {
   const el = $('#model-last');
   if (!el) return;
-  let last = '';
-  try { last = localStorage.getItem(MODEL_LAST_KEY) || ''; } catch (e) { /* noop */ }
-  el.hidden = !last;
-  if (last) el.textContent = `前回使ったモデル：${modelName(last)}`;
+  let last = null;
+  try { last = JSON.parse(localStorage.getItem(MODEL_LAST_KEY) || 'null'); } catch (e) { last = null; }
+  el.hidden = !(last && last.model);
+  if (last && last.model) el.textContent = `前回使ったモデル：${modelName(last.model)}${last.key ? `／APIキー 第${last.key}優先` : ''}`;
 }
 
 document.addEventListener('change', (e) => {
   const t = e.target;
-  if (!t || t.name !== 'aiModel') return;
-  setAiModel(t.value);
-  const slow = SLOW_MODELS.includes(t.value);
-  renderVersion();
-  toast(`AIモデルを「${modelName(t.value)}」にしました${slow ? '（回答に時間がかかることがあります）' : ''}`);
+  if (!t) return;
+  if (t.name === 'aiModel') {
+    setAiModel(t.value);
+    renderVersion();
+    toast(`AIのモードを「${modelName(t.value)}」にしました${SLOW_MODELS.includes(t.value) ? '（回答に時間がかかることがあります）' : ''}`);
+  } else if (t.name === 'thinking') {
+    setThinking(t.value);
+    renderVersion();
+    toast(`思考レベルを「${thinkingName(t.value)}」にしました${t.value === 'high' ? '（回答に時間がかかります）' : ''}`);
+  }
 });
 
 /* ========== セッション ========== */
@@ -343,6 +382,7 @@ function clearSession() {
   renderBulkPhotos();
   renderBulk();
   renderAvoidNotice();
+  if (typeof extClear === 'function') extClear();
 }
 
 function handleAuthExpired(message) {
@@ -366,7 +406,8 @@ function logout() {
 /* ========== 画面切り替え ========== */
 
 function showView(name) {
-  ['auth', 'change', 'main'].forEach((v) => { $(`#view-${v}`).hidden = v !== name; });
+  ['auth', 'change', 'main', 'public'].forEach((v) => { const el = $(`#view-${v}`); if (el) el.hidden = v !== name; });
+  document.body.dataset.view = name;
   $('#tabbar').hidden = name !== 'main';
   if (name === 'change') {
     const f = $('#form-change-forced');
@@ -407,6 +448,7 @@ function switchTab(tab) {
   if (tab === 'recipes') loadRecipes();
   if (tab === 'menu') openMenuTab();
   if (tab === 'settings') renderSettings();
+  if (typeof extOnTab === 'function') extOnTab(tab);
   window.scrollTo(0, 0);
 }
 
@@ -492,10 +534,13 @@ function bindAuthForms() {
     const email = f.email.value.trim();
     const nickname = f.nickname.value.trim();
     if (!email || !nickname) return formMsg(f, 'メールアドレスとニックネームを入力してください');
+    const agree = {};
+    $$('input[data-agree]', f).forEach((c) => { agree[c.dataset.agree] = c.checked; });
+    if (Object.values(agree).some((v) => !v)) return formMsg(f, '注意事項・免責事項・自己責任・当事者間での解決のすべてを確認し、チェックを入れてください');
     formMsg(f, '');
     setBusy(btn, true);
     try {
-      await api('register', { email, nickname });
+      await api('register', { email, nickname, agree });
       f.reset();
       setAuthTab('login');
       const login = $('#form-login');
@@ -595,6 +640,7 @@ function renderSettings() {
   renderModelList();
   renderVersion();
   loadServerVersion();
+  if (typeof extRenderSettings === 'function') extRenderSettings();
 }
 
 /* ========== バージョン情報 ========== */
@@ -614,7 +660,7 @@ function renderVersion() {
   box.innerHTML = `<dl class="ver-list">
       <dt>アプリ</dt><dd>v${esc(APP_VERSION)}（${esc(APP_BUILD_DATE)}）</dd>
       <dt>サーバー（GAS）</dt><dd>${server}</dd>
-      <dt>AIモデル</dt><dd>${esc(modelName(getAiModel()))}</dd>
+      <dt>AIのモード</dt><dd>${esc(modelName(getAiModel()))}／思考レベル：${esc(thinkingName(getThinking()))}</dd>
       <dt>接続先</dt><dd class="ver-url">${esc(CONFIG.GAS_URL ? CONFIG.GAS_URL.replace(/^(https:\/\/[^/]+\/macros\/s\/)(.{6}).*(.{6})(\/exec)$/, '$1$2…$3$4') : '未設定')}</dd>
     </dl>
     ${mismatch ? '<p class="ver-warn">アプリとサーバーのバージョンが違います。Code.gs を新バージョンでデプロイしたか、ブラウザの再読み込みで最新の画面になっているか確認してください。</p>' : ''}`;
@@ -923,7 +969,8 @@ function renderDialog(item) {
   const r = item.recipe;
   const src = item.imageData || item.imageUrl;
   const servings = r.servings || (item.input && item.input.servings) || '';
-  const imported = isImported(item);
+  const imported = isImported(item) || item.mine === false;
+  const mine = item.mine !== false;
   const ingItem = (x, showTag) => `<li>
       <span class="ing-name">${esc(x.name)}${showTag && !x.fromFridge ? '<em class="tag-buy">買い足し</em>' : ''}</span>
       <span class="leader" aria-hidden="true"></span>
@@ -933,30 +980,32 @@ function renderDialog(item) {
   $('#recipe-dialog').innerHTML = `<div class="sheet">
     <div class="sheet-bar">
       <button type="button" class="sheet-close" data-close>閉じる</button>
-      ${favButton(item)}
+      ${mine && state.token ? favButton(item) : ''}
     </div>
 
     <figure class="dish">
       ${src
         ? `<img src="${esc(src)}" alt="${esc(r.title)}の写真" data-rid="${esc(item.id)}">`
         : '<div class="dish-empty" aria-hidden="true">🍽️</div>'}
-      <label class="btn btn-outline dish-upload">
+      ${mine && state.token ? `<label class="btn btn-outline dish-upload">
         <input type="file" accept="image/*" class="sr-only" data-photo="${esc(item.id)}">
         <span>${src ? '写真を変える' : '作った料理の写真を追加'}</span>
-      </label>
+      </label>` : ''}
     </figure>
 
     <h2 id="dlg-title" class="sheet-title">${esc(r.title)}</h2>
     ${r.summary ? `<p class="sheet-summary">${esc(r.summary)}</p>` : ''}
     <div class="pills">
-      <span class="pill">${r.cookingTimeMinutes}分</span>
+      ${r.cookingTimeMinutes ? `<span class="pill">${r.cookingTimeMinutes}分</span>` : ''}
       ${servings ? `<span class="pill">${esc(servings)}人分</span>` : ''}
-      <span class="pill">${esc(r.difficulty)}</span>
+      ${item.web ? '<span class="pill pill-sky">ネットのレシピ</span>' : `<span class="pill">${esc(r.difficulty)}</span>`}
       ${r.genre ? `<span class="pill pill-mint">${esc(r.genre)}</span>` : ''}
-      ${imported ? '<span class="pill pill-sky">取り込み</span>' : ''}
+      ${isImported(item) ? '<span class="pill pill-sky">取り込み</span>' : ''}
+      ${!mine && !item.web ? `<span class="pill pill-butter">${esc(item.ownerNickname || '会員')}さんのレシピ</span>` : ''}
       ${isMenuRecipe(item) ? '<span class="pill pill-butter">献立</span>' : ''}
     </div>
     ${sourceHtml(item)}
+    ${typeof extRecipeTop === 'function' ? extRecipeTop(item) : ''}
     ${hasFamilyRules() ? ngBoxHtml(checkRecipe(r), true) : ''}
 
     <section class="sec">
@@ -966,8 +1015,9 @@ function renderDialog(item) {
     </section>
 
     <section class="sec">
-      <h3>作り方</h3>
-      <ol class="steps">${r.steps.map((s) => `<li><span>${esc(s)}</span></li>`).join('')}</ol>
+      <h3>作り方${r.steps.length && typeof extSpeakButton === 'function' ? extSpeakButton(item.id) : ''}</h3>
+      ${r.steps.length ? `<ol class="steps">${r.steps.map((s, i) => `<li data-step="${i}"><span>${esc(s)}</span></li>`).join('')}</ol>`
+        : (typeof extNoSteps === 'function' ? extNoSteps(item) : '<p class="hint">作り方は登録されていません。</p>')}
     </section>
 
     ${r.tips ? `<section class="sec tips"><h3>おいしく作るコツ</h3><p>${esc(r.tips)}</p></section>` : ''}
@@ -977,10 +1027,11 @@ function renderDialog(item) {
       <ul class="subs">${r.substitutions.map((s) => `<li><strong>${esc(s.from)}</strong>の代わりに：${esc(s.to)}</li>`).join('')}</ul>
     </section>` : ''}
 
-    <p class="sheet-date">${esc(formatDate(item.createdAt))} に${imported ? '取り込み' : isMenuRecipe(item) ? '献立から作成' : '提案'}</p>
+    ${typeof extRecipeBottom === 'function' ? extRecipeBottom(item) : ''}
+    <p class="sheet-date">${esc(formatDate(item.createdAt))} に${!mine ? '公開' : isImported(item) ? '取り込み' : isMenuRecipe(item) ? '献立から作成' : '作成'}</p>
     <div class="sheet-actions">
       <button type="button" class="btn btn-outline" data-copy="${esc(item.id)}">テキストでコピー</button>
-      <button type="button" class="btn btn-danger-text" data-delete="${esc(item.id)}">このレシピを削除</button>
+      ${mine && state.token ? `<button type="button" class="btn btn-danger-text" data-delete="${esc(item.id)}">このレシピを削除</button>` : ''}
     </div>
   </div>`;
 }
@@ -989,14 +1040,15 @@ function recipeText(item) {
   const r = item.recipe;
   const lines = [`【${r.title}】`];
   if (r.summary) lines.push(r.summary);
-  lines.push(`調理時間 ${r.cookingTimeMinutes}分${r.servings ? `／${r.servings}人分` : ''}`, '', '■材料');
+  lines.push(`${r.cookingTimeMinutes ? `調理時間 ${r.cookingTimeMinutes}分` : ''}${r.servings ? `／${r.servings}人分` : ''}`, '', '■材料');
   r.ingredients.forEach((x) => lines.push(`・${x.name}　${x.amount}`));
   r.seasonings.forEach((x) => lines.push(`・${x.name}　${x.amount}`));
   lines.push('', '■作り方');
   r.steps.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
+  if (!r.steps.length) lines.push('（作り方は出典のページをご覧ください）');
   if (r.tips) lines.push('', '■コツ', r.tips);
   const src = item.source || {};
-  if (src.type === 'url' && src.url) lines.push('', `出典：${src.siteName ? src.siteName + ' ' : ''}${src.url}`);
+  if (['url', 'web', 'shared'].includes(src.type) && src.url) lines.push('', `出典：${src.siteName ? src.siteName + ' ' : ''}${src.url}`);
   return lines.join('\n');
 }
 
@@ -1034,6 +1086,15 @@ function sourceHtml(item) {
   if (src.type === 'url' && /^https?:\/\//i.test(src.url || '')) {
     return `<p class="source-line"><span>取り込み元</span>`
       + `<a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.siteName || src.url)}</a></p>`;
+  }
+  if (['web', 'shared'].includes(src.type) && /^https?:\/\//i.test(src.url || '')) {
+    return `<p class="source-line"><span>出典</span>`
+      + `<a href="${esc(src.url)}" target="_blank" rel="noopener noreferrer">${esc(src.siteName || src.url)}</a></p>`;
+  }
+  if (src.type === 'shared') return `<p class="source-line">${esc(src.ownerNickname || '会員')}さんのレシピから保存</p>`;
+  if (src.basedOn && /^https?:\/\//i.test(src.basedOn.url || '')) {
+    return `<p class="source-line"><span>もとにしたレシピ</span>`
+      + `<a href="${esc(src.basedOn.url)}" target="_blank" rel="noopener noreferrer">${esc(src.basedOn.siteName || src.basedOn.title || src.basedOn.url)}</a>（作り方はAIが新しく作成）</p>`;
   }
   if (src.type === 'text') return '<p class="source-line">貼り付けた文章から取り込み</p>';
   if (src.type === 'image') return '<p class="source-line">写真から取り込み</p>';
@@ -1469,6 +1530,8 @@ function applySettings(s) {
   s = s || {};
   state.settings.household = s.household || { members: [], commonAvoid: '' };
   state.settings.menuPrefs = mergeMenuPrefs(s.menuPrefs);
+  state.settings.shareDefaults = s.shareDefaults || null;
+  if (typeof renderShareDefaults === 'function') renderShareDefaults();
   let push = false;
   if (!state.fridgeDirty && Array.isArray(s.fridge) && s.fridge.length) {
     state.ingredients = s.fridge.slice(0, MAX_INGREDIENTS);
@@ -1532,6 +1595,7 @@ function bindRecipesPanel() {
 }
 
 async function loadRecipes() {
+  if (['shared', 'web'].includes(state.recipeFilter) && typeof extLoadShared === 'function') return extLoadShared(state.recipeFilter);
   const kind = state.recipeFilter === 'fav' ? 'favorites' : 'history';
   const box = $('#recipes-list');
   if (state.loaded[kind]) renderRecipes();
@@ -1551,6 +1615,7 @@ async function loadRecipes() {
 
 function renderRecipes() {
   const f = state.recipeFilter;
+  if (['shared', 'web'].includes(f)) { if (typeof extRenderShared === 'function') extRenderShared(); return; }
   const kind = f === 'fav' ? 'favorites' : 'history';
   const box = $('#recipes-list');
   if (!box || !state.loaded[kind]) return;
@@ -1589,10 +1654,10 @@ function listRow(item) {
       <span class="row-thumb">${thumb}</span>
       <span class="row-text">
         <span class="row-title">${esc(r.title || item.title)}</span>
-        <span class="row-sub"><span>${esc(formatDate(item.createdAt))}</span><span>${r.cookingTimeMinutes}分</span>${isImported(item) ? '<span>取り込み</span>' : ''}${isMenuRecipe(item) ? '<span>献立</span>' : ''}${ng ? '<span class="row-ng">⚠ NG食材</span>' : ''}</span>
+        <span class="row-sub">${item.mine === false ? `<span class="row-owner">${esc(item.ownerNickname || '会員')}</span>` : ''}<span>${esc(formatDate(item.createdAt))}</span>${r.cookingTimeMinutes ? `<span>${r.cookingTimeMinutes}分</span>` : ''}${isImported(item) ? '<span>取り込み</span>' : ''}${isMenuRecipe(item) ? '<span>献立</span>' : ''}${ng ? '<span class="row-ng">⚠ NG食材</span>' : ''}${typeof visBadge === 'function' && item.mine !== false ? visBadge(item.visibility) : ''}</span>
       </span>
     </button>
-    ${favButton(item)}
+    ${item.mine === false ? '' : favButton(item)}
   </article>`;
 }
 
@@ -2330,6 +2395,7 @@ function renderPlan() {
       <label for="plan-switch">ほかの献立</label>
       <select id="plan-switch" data-m-switch>${state.menuList.map((m) => `<option value="${esc(m.id)}" ${m.id === plan.id ? 'selected' : ''}>${esc(m.title)}</option>`).join('')}</select>
     </div>` : ''}
+    ${typeof extMenuShareBar === 'function' ? extMenuShareBar(plan) : ''}
     ${ngCount ? `<div class="ng-box is-ng" role="alert"><strong>⚠ 使えない食材を含む料理が${ngCount}品あります</strong><p>「この日を作り直す」で作り直すか、作り方を開いたときに材料を置き換えてください。</p></div>` : ''}
 
     <div class="days">

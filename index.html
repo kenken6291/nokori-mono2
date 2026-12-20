@@ -4,13 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>のこりものレシピ｜冷蔵庫の残り物からレシピ提案</title>
-  <meta name="description" content="冷蔵庫に余っている食材を入れるだけで、AIが家にある調味料で作れるレシピを考えます。家族のアレルギーに配慮した1週間の献立と買い物リストも作れます。">
+  <meta name="description" content="冷蔵庫に余っている食材を入れるだけで、AIが家にある調味料で作れるレシピを考えます。家族のアレルギーに配慮した1週間の献立と買い物リスト、家族や友人だけへの公開、料理イベントの共有もできます。">
+  <meta property="og:title" content="のこりものレシピ">
+  <meta property="og:description" content="冷蔵庫の残り物からAIがレシピを提案。家族や友人とレシピ・献立・イベントを共有できます。">
+  <meta property="og:type" content="website">
   <meta name="theme-color" content="#CFE8DC">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='88'>🥕</text></svg>">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@500;700;900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=2.2.0">
+  <link rel="stylesheet" href="style.css?v=3.0.0">
 </head>
 <body>
 
@@ -20,17 +23,25 @@
         <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-name">のこりもの<small>レシピ</small></span>
       </div>
-      <div class="topbar-user" id="topbar-user" hidden>
-        <span id="topbar-nickname"></span>
+      <div class="topbar-right">
+        <div class="topbar-user" id="topbar-user" hidden>
+          <span id="topbar-nickname"></span>
+        </div>
+        <button type="button" class="help-btn" data-x="guide" aria-label="使い方">？<span>使い方</span></button>
       </div>
     </div>
   </header>
 
   <!-- ===== ログイン・登録・再発行 ===== -->
   <main id="view-auth" class="view" hidden>
+    <div class="bg-video" id="bg-video" aria-hidden="true" hidden></div>
     <section class="auth">
       <h1 class="auth-title">冷蔵庫の残り物で、<br>今日なに作る？</h1>
-      <p class="auth-lead">余っている食材を入れるだけで、家にある調味料で作れるレシピをAIが考えます。</p>
+      <p class="auth-lead">余っている食材を入れるだけで、家にある調味料で作れるレシピをAIが考えます。家族や友人だけにレシピ・献立・イベントを公開することもできます。</p>
+      <div class="auth-quick">
+        <button type="button" class="btn btn-outline" data-x="public">ログインせずに公開レシピを見る</button>
+        <button type="button" class="btn btn-text" data-x="guide">使い方を見る</button>
+      </div>
 
       <div class="auth-card">
         <div class="auth-tabs" role="tablist" aria-label="ログインと登録">
@@ -66,8 +77,16 @@
             <input id="reg-nickname" name="nickname" type="text" maxlength="20" autocomplete="nickname" required>
           </div>
           <p class="hint">入力したメールアドレスに仮パスワードが届きます。最初のログインでご自身のパスワードに変更します。</p>
+          <fieldset class="agree-box">
+            <legend>ご利用の前に（すべてにチェックが必要です）</legend>
+            <p class="hint"><button type="button" class="btn-link" data-x="terms">注意事項・免責事項の全文を読む</button></p>
+            <label class="check"><input type="checkbox" data-agree="notice"><span><strong>注意事項</strong>を読み、内容を理解しました（アレルギー・食材の状態・加熱の具合はご自身で確認します）</span></label>
+            <label class="check"><input type="checkbox" data-agree="disclaimer"><span><strong>免責事項</strong>に同意します（AIの提案やネットのレシピの正確さは保証されません）</span></label>
+            <label class="check"><input type="checkbox" data-agree="selfResponsibility"><span>このサービスは<strong>自己責任</strong>で利用します</span></label>
+            <label class="check"><input type="checkbox" data-agree="betweenParties"><span>会員どうし・イベント参加者どうしのトラブルは<strong>当事者間で解決</strong>します</span></label>
+          </fieldset>
           <p class="form-msg" role="alert"></p>
-          <button class="btn btn-primary btn-block" type="submit">仮パスワードを受け取る</button>
+          <button class="btn btn-primary btn-block" type="submit">同意して仮パスワードを受け取る</button>
         </form>
 
         <form id="form-reset" class="form" data-auth-panel="reset" novalidate hidden>
@@ -126,7 +145,7 @@
 
         <div class="ing-entry">
           <label for="ing-input" class="sr-only">食材の名前</label>
-          <input id="ing-input" type="text" placeholder="例：キャベツ、ちくわ" autocomplete="off" enterkeyhint="done" maxlength="60">
+          <input id="ing-input" type="text" placeholder="例：キャベツ、ちくわ" autocomplete="off" enterkeyhint="done" maxlength="60" data-voice="ingredients">
           <button id="ing-add" type="button" class="btn btn-ink">追加</button>
         </div>
 
@@ -179,7 +198,7 @@
 
         <div class="field">
           <label for="note">ほかの希望（なくても大丈夫）</label>
-          <textarea id="note" name="note" rows="2" maxlength="200" placeholder="例：辛くない味にしたい、洗い物を少なく"></textarea>
+          <textarea id="note" name="note" rows="2" maxlength="200" placeholder="例：辛くない味にしたい、洗い物を少なく" data-voice></textarea>
         </div>
 
         <button type="submit" class="btn btn-primary btn-block btn-big">レシピを考えてもらう</button>
@@ -209,7 +228,7 @@
 
         <div class="field" data-import-mode="text" hidden>
           <label for="import-text">レシピの文章</label>
-          <textarea id="import-text" name="text" rows="9" maxlength="12000" placeholder="材料と作り方を含めて貼り付けてください。&#10;例：&#10;鶏むね肉 1枚&#10;片栗粉 大さじ1&#10;1. 鶏肉をそぎ切りにする…"></textarea>
+          <textarea id="import-text" name="text" rows="9" maxlength="12000" data-voice placeholder="材料と作り方を含めて貼り付けてください。&#10;例：&#10;鶏むね肉 1枚&#10;片栗粉 大さじ1&#10;1. 鶏肉をそぎ切りにする…"></textarea>
           <p class="hint">メモ帳やメッセージに残したレシピ、ページからコピーした文章に使えます。</p>
         </div>
 
@@ -281,12 +300,50 @@
         <label class="seg"><input type="radio" name="recipeFilter" value="fav"><span>お気に入り</span></label>
         <label class="seg"><input type="radio" name="recipeFilter" value="imported"><span>取り込み</span></label>
         <label class="seg"><input type="radio" name="recipeFilter" value="menu"><span>献立</span></label>
+        <label class="seg"><input type="radio" name="recipeFilter" value="shared"><span>みんなの</span></label>
+        <label class="seg"><input type="radio" name="recipeFilter" value="web"><span>ネット</span></label>
+      </div>
+      <div class="recipes-tools">
+        <button type="button" class="btn-link" data-x="share-manage">公開の管理（一覧で公開・非公開を変える）</button>
       </div>
       <div class="field recipe-search">
         <label for="recipe-search" class="sr-only">レシピを探す</label>
-        <input id="recipe-search" type="search" placeholder="料理名・食材で探す" autocomplete="off" enterkeyhint="search">
+        <input id="recipe-search" type="search" placeholder="料理名・食材で探す" autocomplete="off" enterkeyhint="search" data-voice>
       </div>
       <div id="recipes-list" class="recipe-list"></div>
+    </section>
+
+    <!-- イベント -->
+    <section class="panel" data-panel="events" hidden>
+      <h2 class="panel-title">料理イベント</h2>
+      <p class="panel-lead">持ち寄り会・料理教室・試食会などを登録して、家族や友人に知らせます。チラシや案内の写真から内容を読み取れます。</p>
+      <div class="ev-actions">
+        <button type="button" class="btn btn-primary" data-x="event-new">イベントを登録</button>
+        <label class="btn btn-outline">
+          <input type="file" accept="image/*" multiple class="sr-only" id="ev-photo-read">
+          <span>写真から読み取って登録</span>
+        </label>
+      </div>
+      <div class="subtabs" role="tablist" aria-label="イベントの表示">
+        <button type="button" role="tab" data-x="ev-view" data-v="upcoming" aria-selected="true">これから</button>
+        <button type="button" role="tab" data-x="ev-view" data-v="mine" aria-selected="false">自分の</button>
+        <button type="button" role="tab" data-x="ev-view" data-v="past" aria-selected="false">終わったもの</button>
+      </div>
+      <div id="events-list" class="ev-list"></div>
+    </section>
+
+    <!-- 公開の管理 -->
+    <section class="panel" data-panel="share" hidden>
+      <h2 class="panel-title">公開の管理</h2>
+      <p class="panel-lead">自分のレシピ・献立・イベントを、誰に見せるかを一覧で変えられます。チェックを入れて、まとめて変えることもできます。</p>
+      <div class="subtabs" role="tablist" aria-label="種類">
+        <button type="button" role="tab" data-x="sm-kind" data-v="recipes" aria-selected="true">レシピ</button>
+        <button type="button" role="tab" data-x="sm-kind" data-v="menus" aria-selected="false">献立</button>
+        <button type="button" role="tab" data-x="sm-kind" data-v="events" aria-selected="false">イベント</button>
+      </div>
+      <div class="sm-filter" role="radiogroup" aria-label="公開範囲で絞り込み" id="sm-filter"></div>
+      <div id="share-manage"></div>
+      <button type="button" class="btn btn-text btn-block" data-go="recipes">レシピに戻る</button>
     </section>
 
     <!-- 設定 -->
@@ -313,11 +370,38 @@
       </div>
 
       <div class="settings-block">
-        <h3>AIモデル（Gemini）</h3>
+        <h3>公開相手のグループ</h3>
+        <p class="hint">家族・友人など、「指定した会員に公開」で選ぶ相手をグループにまとめます。相手は会員登録が必要です（メールアドレスで探します）。</p>
+        <div id="groups-box"></div>
+        <button type="button" class="btn btn-outline" data-x="group-new">グループを作る</button>
+      </div>
+
+      <div class="settings-block">
+        <h3>公開範囲の初期値</h3>
+        <p class="hint">新しく作ったものを、最初にどこまで公開するかを決めます。あとから1つずつ・まとめて変えられます。</p>
+        <div id="share-defaults"></div>
+        <button type="button" class="btn btn-outline" data-x="share-manage">公開の管理を開く</button>
+      </div>
+
+      <div class="settings-block">
+        <h3>AI（Gemini）のモード</h3>
         <p class="hint">レシピ提案・取り込み・献立づくりに使うAIを選べます。</p>
-        <div id="model-list" class="model-list" role="radiogroup" aria-label="AIモデル"></div>
-        <p class="hint model-note">選んだモデルが使えない時は、汎用の最新モデルに自動で切り替わります。</p>
+        <div id="model-list" class="model-list" role="radiogroup" aria-label="AIのモード"></div>
+        <h4 class="sub-h">思考レベル</h4>
+        <div id="thinking-list" class="segmented thinking" role="radiogroup" aria-label="思考レベル"></div>
+        <p class="hint model-note">選んだモードが使えない時は、自動モードに切り替わります。APIキーは第1〜第3優先まで登録でき、使えない時は次のキーに自動で切り替わります。</p>
         <p class="hint model-last" id="model-last" hidden></p>
+      </div>
+
+      <div class="settings-block">
+        <h3>読み上げと音声入力</h3>
+        <div id="voice-settings"></div>
+      </div>
+
+      <div class="settings-block">
+        <h3>ネットのレシピ自動収集</h3>
+        <p class="hint">レシピサイトの公開データ（料理名・材料・出典リンク）を自動で集め、「レシピ → ネット」に並べます（1日100件・合計2000件まで）。</p>
+        <div id="crawl-status"></div>
       </div>
 
       <div class="settings-block">
@@ -346,8 +430,36 @@
         <div id="version-info"></div>
       </div>
 
+      <div class="settings-block">
+        <h3>使い方・規約</h3>
+        <button type="button" class="btn btn-outline" data-x="guide">使い方を見る</button>
+        <button type="button" class="btn btn-text" data-x="terms">注意事項・免責事項</button>
+      </div>
+
       <button type="button" class="btn btn-text btn-block" data-action="logout">ログアウト</button>
       <p class="app-version"><span data-app-version></span></p>
+    </section>
+  </main>
+
+  <!-- ===== ログインしていない人向け：公開レシピ・イベント ===== -->
+  <main id="view-public" class="view" hidden>
+    <section class="panel">
+      <h2 class="panel-title">公開されているレシピ・イベント</h2>
+      <p class="panel-lead">会員の方が「一般公開」にしたレシピ・献立・イベントと、ネットから集めたレシピを見られます。会員になると、家族や友人だけに公開されたものも見られます。</p>
+      <div class="subtabs" role="tablist" aria-label="表示するもの">
+        <button type="button" role="tab" data-x="pub-tab" data-v="members" aria-selected="true">みんなのレシピ</button>
+        <button type="button" role="tab" data-x="pub-tab" data-v="web" aria-selected="false">ネットのレシピ</button>
+        <button type="button" role="tab" data-x="pub-tab" data-v="menus" aria-selected="false">献立</button>
+        <button type="button" role="tab" data-x="pub-tab" data-v="events" aria-selected="false">イベント</button>
+      </div>
+      <div class="field recipe-search">
+        <label for="pub-search" class="sr-only">探す</label>
+        <input id="pub-search" type="search" placeholder="料理名・食材で探す" autocomplete="off" enterkeyhint="search" data-voice>
+      </div>
+      <div id="pub-list" class="recipe-list"></div>
+      <div class="pub-foot">
+        <button type="button" class="btn btn-primary btn-block" data-x="to-login">ログイン・新規登録</button>
+      </div>
     </section>
   </main>
 
@@ -369,6 +481,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h11a3 3 0 0 1 3 3v12H8a3 3 0 0 1-3-3v-12Z"/><path d="M5 16.5a3 3 0 0 1 3-3h11"/><path d="M9 8h6"/></svg>
       <span>レシピ</span>
     </button>
+    <button type="button" data-tab="events">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7-4.4-7-10a7 7 0 0 1 14 0c0 5.6-7 10-7 10Z"/><circle cx="12" cy="11" r="2.5"/></svg>
+      <span>イベント</span>
+    </button>
     <button type="button" data-tab="settings">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
       <span>設定</span>
@@ -376,6 +492,8 @@
   </nav>
 
   <dialog id="recipe-dialog" class="recipe-dialog" aria-labelledby="dlg-title"></dialog>
+  <dialog id="x-dialog" class="recipe-dialog x-dialog"></dialog>
+  <audio id="tts-audio" preload="none"></audio>
 
   <div id="loading" class="loading" hidden>
     <div class="loading-box">
@@ -387,7 +505,8 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <!-- config.js（GASのURLなど）→ app.js の順に読み込む。更新したら ?v= の数字を上げるとキャッシュが切り替わる -->
-  <script src="config.js?v=2.2.0"></script>
-  <script src="app.js?v=2.2.0"></script>
+  <script src="config.js?v=3.0.0"></script>
+  <script src="app.js?v=3.0.0"></script>
+  <script src="ext.js?v=3.0.0"></script>
 </body>
 </html>

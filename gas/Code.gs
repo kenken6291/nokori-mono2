@@ -7,8 +7,11 @@
  *   3. デプロイ → 新しいデプロイ → 種類「ウェブアプリ」
  *        実行ユーザー: 自分 / アクセスできるユーザー: 全員
  *
- * 主な機能: 会員認証 / 冷蔵庫の残り物からレシピ提案 / 外部レシピの取り込み（URL・文章・写真・一括）
+ * 主な機能: 会員認証（規約同意つき） / 冷蔵庫の残り物からレシピ提案 / 外部レシピの取り込み（URL・文章・写真・一括）
  *           家族構成とアレルギー / 1週間の献立づくり / 期間を指定した買い物リスト
+ *           公開範囲（非公開・一般公開・会員に公開・指定した会員に公開）と公開相手のグループ / みんなのレシピ
+ *           料理イベント（写真から読み取り） / Gemini TTS 読み上げ / ネットのレシピ自動収集（1日100件・合計2000件まで）
+ *           Gemini APIキー3本の自動切り替え / AIモード（自動・Helium・Neon・Carbon）と思考レベル
  *
  * ※ コードを変更したら「デプロイを管理」→ 鉛筆アイコン → バージョン「新バージョン」で再デプロイ。
  *    （保存しただけでは公開中のURLに反映されません）
@@ -16,33 +19,53 @@
 
 const APP_NAME = 'のこりものレシピ';
 // バージョン（app.js の APP_VERSION とそろえる。設定画面で両方を表示し、違えば警告します）
-const SERVER_VERSION = '2.2.0';
-const SERVER_BUILD_DATE = '2026-11-20';
+const SERVER_VERSION = '3.0.0';
+const SERVER_BUILD_DATE = '2026-12-20';
 
 const SHEET_USERS = 'users';
 const SHEET_RECIPES = 'recipes';
 const SHEET_SETTINGS = 'settings';
 const SHEET_MENUS = 'menus';
+const SHEET_GROUPS = 'groups';
+const SHEET_EVENTS = 'events';
+const SHEET_CRAWL = 'crawl_log';
 const USER_HEADERS = [
   'id', 'email', 'nickname', 'passwordHash', 'salt', 'status',
   'mustChangePassword', 'failCount', 'lockedUntil', 'tokenVersion',
-  'createdAt', 'updatedAt', 'lastLoginAt'
+  'createdAt', 'updatedAt', 'lastLoginAt', 'agreedAt', 'agreeVersion'
 ];
 const RECIPE_HEADERS = [
   'id', 'userId', 'title', 'source', 'recipeDataJson', 'driveFileId', 'imageFileId',
-  'favorite', 'createdAt', 'updatedAt', 'sourceUrl'
+  'favorite', 'createdAt', 'updatedAt', 'sourceUrl', 'visibility', 'shareToJson', 'keywords'
 ];
+// visibility 列: private（非公開・既定） / public（一般公開：ログインしていない人も見られる）
+//               members（登録会員に公開） / specified（指定した会員だけ。shareToJson に {groups:[], users:[]}）
+// keywords 列: 料理名と材料名をつないだ検索用の文字列
+const GROUP_HEADERS = ['id', 'ownerId', 'name', 'memberIdsJson', 'createdAt', 'updatedAt'];
+const EVENT_HEADERS = [
+  'id', 'userId', 'title', 'date', 'startTime', 'endTime', 'place', 'address', 'fee', 'capacity',
+  'detail', 'contact', 'url', 'imageFileId', 'visibility', 'shareToJson', 'createdAt', 'updatedAt'
+];
+const CRAWL_HEADERS = ['url', 'status', 'title', 'recipeId', 'at'];
+const WEB_USER_ID = '__web__';           // ネットから自動収集したレシピの持ち主
+const VISIBILITIES = ['private', 'public', 'members', 'specified'];
+const AGREE_VERSION = '2026-12-20';
+const AGREE_KEYS = ['notice', 'disclaimer', 'selfResponsibility', 'betweenParties'];
 // source 列: ai（AI提案） / url（ウェブページ） / text（貼り付けた文章） / image（写真） / menu（献立から作成）
 // sourceUrl 列: URLから取り込んだときの正規化したURL（一括取り込みの重複チェック用）
 const SETTINGS_HEADERS = ['userId', 'dataJson', 'updatedAt'];
 const MENU_HEADERS = [
-  'id', 'userId', 'title', 'startDate', 'endDate', 'planJson', 'driveFileId', 'createdAt', 'updatedAt'
+  'id', 'userId', 'title', 'startDate', 'endDate', 'planJson', 'driveFileId', 'createdAt', 'updatedAt',
+  'visibility', 'shareToJson'
 ];
 const HEADERS_BY_SHEET = {};
 HEADERS_BY_SHEET[SHEET_USERS] = USER_HEADERS;
 HEADERS_BY_SHEET[SHEET_RECIPES] = RECIPE_HEADERS;
 HEADERS_BY_SHEET[SHEET_SETTINGS] = SETTINGS_HEADERS;
 HEADERS_BY_SHEET[SHEET_MENUS] = MENU_HEADERS;
+HEADERS_BY_SHEET[SHEET_GROUPS] = GROUP_HEADERS;
+HEADERS_BY_SHEET[SHEET_EVENTS] = EVENT_HEADERS;
+HEADERS_BY_SHEET[SHEET_CRAWL] = CRAWL_HEADERS;
 
 const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // ログイン有効期限: 7日
 const MAX_LOGIN_FAIL = 5;                      // 連続失敗でロック
@@ -52,6 +75,7 @@ const DEFAULT_MODEL = 'gemini-3.8-flash';
 // 画面で選べるGeminiモデル（app.js の AI_MODELS とそろえる）
 const MODEL_OPTIONS = {
   'auto': '自動モード（汎用の最新）',
+  'gemini-4-helium': '4 Helium',
   'gemini-4-hydrogen': '4 Hydrogen',
   'gemini-4-neon': '4 Neon',
   'gemini-4-carbon': '4 Carbon',
@@ -60,7 +84,18 @@ const MODEL_OPTIONS = {
   'gemini-3.5-flash': '3.5 Flash'
 };
 // 自動モードで試す順番（使えないモデルは飛ばして次へ）。スクリプトプロパティ GEMINI_MODEL があれば最優先
-const AUTO_MODEL_CHAIN = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash'];
+const AUTO_MODEL_CHAIN = ['gemini-4-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash'];
+// 画面の「モード」（Geminiアプリのモード一覧と同じ並び）。モデル名はスクリプトプロパティで差し替えられます
+const MODE_OPTIONS = {
+  auto: { label: '自動モード', prop: '', model: '' },
+  helium: { label: '日々の暮らしをサポート（Helium）', prop: 'GEMINI_MODEL_HELIUM', model: 'gemini-4-helium' },
+  neon: { label: '詳細な分析（Neon）', prop: 'GEMINI_MODEL_NEON', model: 'gemini-4-neon' },
+  carbon: { label: 'コードと複雑な作業（Carbon）', prop: 'GEMINI_MODEL_CARBON', model: 'gemini-4-carbon' }
+};
+// 思考レベル（画面の表示 → APIの thinkingLevel）
+const THINKING_OPTIONS = { low: 'low', standard: 'medium', high: 'high' };
+let REQUEST_THINKING_ = '';                    // このリクエストの思考レベル（空ならスクリプトプロパティ→既定）
+let KEY_USED_ = 0;                             // 使ったAPIキーの番号（1〜3）
 const BAD_MODEL_CACHE_SEC = 3600;              // 使えなかったモデルは1時間スキップ
 let REQUEST_MODEL_ = 'auto';                   // このリクエストで選ばれたモデル（doPostで設定）
 let MODEL_USED_ = '';                          // 実際に使ったモデル（応答に入れて画面に表示）
@@ -68,6 +103,14 @@ const DEFAULT_THINKING_LEVEL = 'low';        // low / medium / high（3.8 Flash 
 const DEFAULT_HOURLY_LIMIT = 20;               // 1ユーザー1時間あたりのレシピ生成回数
 const DEFAULT_IMPORT_HOURLY_LIMIT = 60;        // 1ユーザー1時間あたりの取り込み回数（一括取り込みを含む）
 const DEFAULT_MENU_HOURLY_LIMIT = 40;          // 1ユーザー1時間あたりの献立・買い物リスト・献立の作り方の作成回数
+const DEFAULT_TTS_HOURLY_LIMIT = 60;           // 1ユーザー1時間あたりの読み上げ回数（保存済みの音声は数えない）
+const TTS_MODEL_CHAIN = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'];
+const TTS_VOICES = ['Kore', 'Aoede', 'Leda', 'Puck', 'Charon', 'Fenrir', 'Orus', 'Zephyr'];
+const MAX_TTS_CHARS = 600;
+const CRAWL_DAILY_LIMIT = 100;                 // ネットのレシピ自動収集：1日あたり
+const CRAWL_TOTAL_LIMIT = 2000;                // ネットのレシピ自動収集：合計
+const CRAWL_PER_RUN = 6;                       // 1回の実行（1時間ごと）で保存する最大件数
+const SHARE_PAGE = 30;                         // みんなのレシピ：1回に返す件数
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const MAX_IMPORT_IMAGES = 3;
 const MAX_IMPORT_TEXT = 12000;
@@ -122,14 +165,36 @@ function doPost(e) {
     getMenu: getMenu_,
     deleteMenu: deleteMenu_,
     makeShoppingList: makeShoppingList_,
-    menuDishRecipe: menuDishRecipe_
+    menuDishRecipe: menuDishRecipe_,
+    // ---- v3: 公開・共有 ----
+    listShared: listShared_,
+    getShared: getShared_,
+    copySharedRecipe: copySharedRecipe_,
+    webRecipeToMine: webRecipeToMine_,
+    myShareList: myShareList_,
+    setVisibility: setVisibility_,
+    listGroups: listGroups_,
+    saveGroup: saveGroup_,
+    deleteGroup: deleteGroup_,
+    findMember: findMember_,
+    // ---- v3: イベント ----
+    listEvents: listEvents_,
+    saveEvent: saveEvent_,
+    deleteEvent: deleteEvent_,
+    readEventImage: readEventImage_,
+    // ---- v3: 読み上げ・ゆかりの地 ----
+    tts: tts_,
+    dishPlace: dishPlace_,
+    crawlStatus: crawlStatus_
   };
 
   const handler = routes[req.action];
   if (!handler) return json_({ ok: false, error: '不明な操作です: ' + req.action });
 
-  REQUEST_MODEL_ = normalizeModel_(req.aiModel);
+  REQUEST_MODEL_ = req.aiMode ? modelForMode_(req.aiMode) : normalizeModel_(req.aiModel);
+  REQUEST_THINKING_ = THINKING_OPTIONS[String(req.thinking || '')] || '';
   MODEL_USED_ = '';
+  KEY_USED_ = 0;
 
   try {
     const result = handler(req) || {};
@@ -138,6 +203,7 @@ function doPost(e) {
       result.modelUsed = MODEL_USED_;
       result.modelLabel = MODEL_OPTIONS[MODEL_USED_] || MODEL_USED_;
       result.modelFallback = REQUEST_MODEL_ !== 'auto' && REQUEST_MODEL_ !== MODEL_USED_;
+      result.keyUsed = KEY_USED_;
     }
     return json_(result);
   } catch (err) {
@@ -151,12 +217,25 @@ function doPost(e) {
 
 /** バージョン情報（ログイン不要） */
 function version_() {
-  return { app: APP_NAME, version: SERVER_VERSION, build: SERVER_BUILD_DATE, models: Object.keys(MODEL_OPTIONS) };
+  return {
+    app: APP_NAME, version: SERVER_VERSION, build: SERVER_BUILD_DATE,
+    models: Object.keys(MODEL_OPTIONS), modes: Object.keys(MODE_OPTIONS),
+    keys: geminiKeys_().length, agreeVersion: AGREE_VERSION
+  };
 }
 
 /* =========================================================
  * Geminiモデルの選択
  * ======================================================= */
+
+/** 画面のモード（auto / helium / neon / carbon）→ 使うモデル名 */
+function modelForMode_(mode) {
+  const m = MODE_OPTIONS[String(mode || 'auto')];
+  if (!m || !m.model) return 'auto';
+  const id = (m.prop && prop_(m.prop)) || m.model;
+  if (!MODEL_OPTIONS[id]) MODEL_OPTIONS[id] = id; // プロパティで別のモデル名にした場合も受け付ける
+  return id;
+}
 
 function normalizeModel_(m) {
   m = String(m || 'auto').trim();
@@ -168,6 +247,8 @@ function modelChain_() {
   const auto = [];
   const fixed = prop_('GEMINI_MODEL');
   if (fixed) auto.push(fixed.trim());
+  const helium = prop_('GEMINI_MODEL_HELIUM');
+  if (helium) auto.push(helium.trim());
   AUTO_MODEL_CHAIN.concat([DEFAULT_MODEL]).forEach(function (m) { auto.push(m); });
   const list = REQUEST_MODEL_ === 'auto' ? auto : [REQUEST_MODEL_].concat(auto);
   const seen = {};
@@ -199,6 +280,9 @@ function register_(req) {
   const nickname = cleanText_(req.nickname, 20);
   if (!isEmail_(email)) fail_('メールアドレスの形式が正しくありません');
   if (!nickname) fail_('ニックネームを入力してください（20文字まで）');
+  const agree = req.agree || {};
+  const missingAgree = AGREE_KEYS.filter(function (k) { return agree[k] !== true; });
+  if (missingAgree.length) fail_('注意事項・免責事項・自己責任・当事者間での解決のすべてに同意してください');
 
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -225,7 +309,9 @@ function register_(req) {
       tokenVersion: 0,
       createdAt: now,
       updatedAt: now,
-      lastLoginAt: ''
+      lastLoginAt: '',
+      agreedAt: now,
+      agreeVersion: AGREE_VERSION
     }]);
   } finally {
     lock.releaseLock();
@@ -645,6 +731,7 @@ function generateRecipe_(req) {
 function saveRecipes_(uid, records) {
   const now = nowIso_();
   const folder = subFolder_('recipes');
+  const defaults = uid === WEB_USER_ID ? { recipe: 'public', imported: 'public' } : readSettings_(uid).shareDefaults;
   const rows = records.map(function (rec) {
     const id = 'r_' + Utilities.getUuid().replace(/-/g, '');
     const source = rec.source || { type: 'ai' };
@@ -666,7 +753,12 @@ function saveRecipes_(uid, records) {
       favorite: false,
       createdAt: now,
       updatedAt: now,
-      sourceUrl: source.type === 'url' && source.url ? canonicalUrl_(source.url) : ''
+      sourceUrl: (source.type === 'url' || source.type === 'web') && source.url ? canonicalUrl_(source.url) : '',
+      // 自分で作った・AIが考えたレシピは「一般公開」、サイトや本から取り込んだものは「非公開」が既定
+      visibility: VISIBILITIES.indexOf(rec.visibility) >= 0 ? rec.visibility
+        : (['url', 'text', 'image'].indexOf(source.type) >= 0 ? defaults.imported : defaults.recipe),
+      shareToJson: rec.shareTo ? JSON.stringify(sanitizeShareTo_(rec.shareTo)) : '',
+      keywords: recipeKeywords_(rec.recipe)
     };
   });
 
@@ -677,7 +769,14 @@ function saveRecipes_(uid, records) {
   } finally {
     lock.releaseLock();
   }
-  return rows.map(toItem_);
+  return rows.map(function (r) { return toItem_(r, uid); });
+}
+
+function recipeKeywords_(r) {
+  r = r || {};
+  const names = [r.title || ''].concat((r.ingredients || []).map(function (x) { return x.name; }))
+    .concat((r.seasonings || []).map(function (x) { return x.name; }));
+  return cleanText_(names.join(' '), 800);
 }
 
 function buildRecipePrompt_(input) {
@@ -760,12 +859,13 @@ function checkRateLimit_(uid, opts) {
   opts = opts || {};
   const bucket = opts.bucket || 'gen';
   const cache = CacheService.getScriptCache();
-  const cool = !opts.skipCooldown && bucket !== 'menu';
+  const cool = !opts.skipCooldown && bucket !== 'menu' && bucket !== 'tts';
   if (cool && cache.get('cool:' + uid)) fail_('続けて送信されました。数秒おいてからお試しください');
   const conf = {
     gen: ['HOURLY_LIMIT', DEFAULT_HOURLY_LIMIT, '提案'],
     imp: ['IMPORT_HOURLY_LIMIT', DEFAULT_IMPORT_HOURLY_LIMIT, '取り込み'],
-    menu: ['MENU_HOURLY_LIMIT', DEFAULT_MENU_HOURLY_LIMIT, '献立づくり']
+    menu: ['MENU_HOURLY_LIMIT', DEFAULT_MENU_HOURLY_LIMIT, '献立づくり'],
+    tts: ['TTS_HOURLY_LIMIT', DEFAULT_TTS_HOURLY_LIMIT, '読み上げ']
   }[bucket] || ['HOURLY_LIMIT', DEFAULT_HOURLY_LIMIT, '提案'];
   const limit = parseInt(prop_(conf[0]) || conf[1], 10);
   const key = bucket + ':' + uid + ':' + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMddHH');
@@ -783,17 +883,65 @@ function checkRateLimit_(uid, opts) {
  * 400エラーのときは thinkingConfig → responseSchema の順に外して再試行する。
  */
 function callGemini_(input, schema) {
-  const key = prop_('GEMINI_API_KEY');
-  if (!key) fail_('GEMINI_API_KEY が未設定です（管理者向け）');
+  const keys = geminiKeys_();
+  if (!keys.length) fail_('GEMINI_API_KEY が未設定です（管理者向け）');
   const chain = modelChain_();
   let lastError = '';
-  for (let i = 0; i < chain.length; i++) {
-    const r = callGeminiModel_(chain[i], key, input, schema, i < chain.length - 1);
-    if (r.ok) { MODEL_USED_ = chain[i]; return r.data; }
-    if (r.unavailable) markBadModel_(chain[i]);
-    lastError = r.error || lastError;
+  for (let k = 0; k < keys.length; k++) {
+    let keyProblem = false;
+    for (let i = 0; i < chain.length; i++) {
+      const r = callGeminiModel_(chain[i], keys[k].key, input, schema, i < chain.length - 1 || k < keys.length - 1);
+      if (r.ok) { MODEL_USED_ = chain[i]; KEY_USED_ = keys[k].no; return r.data; }
+      if (r.keyProblem) { keyProblem = true; lastError = r.error || lastError; break; }
+      if (r.unavailable) markBadModel_(chain[i]);
+      lastError = r.error || lastError;
+    }
+    // キーが無効・上限に達した → 次の優先順位のキーへ。それ以外（混雑など）も次のキーで試す
+    if (!keyProblem && k === keys.length - 1) break;
+    console.warn('APIキー' + keys[k].no + ' が使えないため次のキーに切り替えます: ' + lastError);
   }
   fail_(lastError || 'AIの呼び出しに失敗しました');
+}
+
+/**
+ * Gemini APIキー（第1〜第3優先）。スクリプトプロパティ:
+ *   GEMINI_API_KEY（第1） / GEMINI_API_KEY_2（第2） / GEMINI_API_KEY_3（第3）
+ * 上限に達した・無効になったキーは10分間うしろに回す。
+ */
+function geminiKeys_() {
+  const cache = CacheService.getScriptCache();
+  const list = [];
+  ['GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3'].forEach(function (name, i) {
+    const v = (prop_(name) || '').trim();
+    if (v) list.push({ no: i + 1, key: v, bad: !!cache.get('badkey:' + (i + 1)) });
+  });
+  return list.filter(function (x) { return !x.bad; }).concat(list.filter(function (x) { return x.bad; }));
+}
+
+function markBadKey_(key) {
+  geminiKeys_().forEach(function (k) {
+    if (k.key === key) {
+      try { CacheService.getScriptCache().put('badkey:' + k.no, '1', 600); } catch (e) { /* noop */ }
+    }
+  });
+}
+
+/** キーを優先順位で切り替えながら fn(key) を呼ぶ（読み上げ・検索つき呼び出し用）。fn は {ok, keyProblem, error, ...} を返す */
+function withGeminiKeys_(fn) {
+  const keys = geminiKeys_();
+  if (!keys.length) fail_('GEMINI_API_KEY が未設定です（管理者向け）');
+  let last = { ok: false, error: 'AIの呼び出しに失敗しました' };
+  for (let k = 0; k < keys.length; k++) {
+    const r = fn(keys[k].key);
+    if (r && r.ok) { KEY_USED_ = keys[k].no; return r; }
+    last = r || last;
+    if (r && r.keyProblem) markBadKey_(keys[k].key);
+  }
+  return last;
+}
+
+function currentThinking_() {
+  return (REQUEST_THINKING_ || prop_('GEMINI_THINKING_LEVEL') || DEFAULT_THINKING_LEVEL).toLowerCase();
 }
 
 /**
@@ -803,7 +951,7 @@ function callGemini_(input, schema) {
  */
 function callGeminiModel_(model, key, input, schema, hasNext) {
   const baseParts = typeof input === 'string' ? [{ text: input }] : input;
-  const thinkingLevel = (prop_('GEMINI_THINKING_LEVEL') || DEFAULT_THINKING_LEVEL).toLowerCase();
+  const thinkingLevel = currentThinking_();
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
 
   let useThinking = thinkingLevel !== 'none';
@@ -860,7 +1008,12 @@ function callGeminiModel_(model, key, input, schema, hasNext) {
     console.warn('Gemini error', code, model, apiMsg);
 
     if (/API key/i.test(apiMsg) && (code === 400 || code === 401 || code === 403)) {
-      fail_('GEMINI_API_KEY が正しくありません（管理者向け）');
+      markBadKey_(key);
+      return { ok: false, keyProblem: true, error: 'Gemini APIキーが正しくないか、使えなくなっています（管理者向け）' };
+    }
+    if (code === 429 && /quota|exceeded|exhausted|billing/i.test(apiMsg)) {
+      markBadKey_(key);
+      return { ok: false, keyProblem: true, error: 'AIの利用上限に達しました。しばらくしてからお試しください' };
     }
     if (isModelUnavailable_(code, apiMsg)) {
       return { ok: false, unavailable: true, error: 'モデル ' + model + ' は使えませんでした' };
@@ -1238,8 +1391,17 @@ function defaultSettings_() {
     household: { members: [], commonAvoid: '' },
     menuPrefs: {},
     fridge: [],
-    seasonings: null
+    seasonings: null,
+    // 新しく作るものの公開範囲の既定値（レシピは一般公開、取り込み・献立・イベントは非公開）
+    shareDefaults: { recipe: 'public', imported: 'private', menu: 'private', event: 'private' }
   };
+}
+
+function sanitizeShareDefaults_(d) {
+  const out = defaultSettings_().shareDefaults;
+  d = d || {};
+  Object.keys(out).forEach(function (k) { if (VISIBILITIES.indexOf(d[k]) >= 0) out[k] = d[k]; });
+  return out;
 }
 
 function readSettings_(uid) {
@@ -1253,6 +1415,7 @@ function readSettings_(uid) {
   if (data.menuPrefs) out.menuPrefs = sanitizeMenuPrefs_(data.menuPrefs);
   if (Array.isArray(data.fridge)) out.fridge = cleanList_(data.fridge, 60, 30);
   if (Array.isArray(data.seasonings)) out.seasonings = cleanList_(data.seasonings, 60, 20);
+  if (data.shareDefaults) out.shareDefaults = sanitizeShareDefaults_(data.shareDefaults);
   out.updatedAt = toIso_(t.rows[i][t.idx.updatedAt]);
   return out;
 }
@@ -1274,6 +1437,7 @@ function saveSettings_(req) {
     if (req.menuPrefs) cur.menuPrefs = sanitizeMenuPrefs_(req.menuPrefs);
     if (Array.isArray(req.fridge)) cur.fridge = cleanList_(req.fridge, 60, 30);
     if (Array.isArray(req.seasonings)) cur.seasonings = cleanList_(req.seasonings, 60, 20);
+    if (req.shareDefaults) cur.shareDefaults = sanitizeShareDefaults_(req.shareDefaults);
     delete cur.updatedAt;
     const now = nowIso_();
     const t = table_(SHEET_SETTINGS);
@@ -1661,7 +1825,7 @@ function saveMenu_(req) {
       updatedAt: now
     };
     if (i >= 0) updateRow_(t, i, row);
-    else { row.createdAt = now; appendRows_(t, [row]); }
+    else { row.createdAt = now; row.visibility = readSettings_(uid).shareDefaults.menu; appendRows_(t, [row]); }
   } finally {
     lock.releaseLock();
   }
@@ -1741,7 +1905,8 @@ function getMenus_(req) {
       const o = obj_(t, r);
       return {
         id: String(o.id), title: String(o.title), startDate: String(o.startDate),
-        endDate: String(o.endDate), updatedAt: toIso_(o.updatedAt), createdAt: toIso_(o.createdAt)
+        endDate: String(o.endDate), updatedAt: toIso_(o.updatedAt), createdAt: toIso_(o.createdAt),
+        visibility: normVisibility_(o.visibility), shareTo: parseShareTo_(o.shareToJson)
       };
     })
     .sort(function (a, b) { return a.createdAt < b.createdAt ? 1 : -1; })
@@ -1967,7 +2132,7 @@ function listRecipes_(uid, onlyFavorite, limit) {
     .map(function (r) { return obj_(t, r); })
     .sort(function (a, b) { return toIso_(b.createdAt) < toIso_(a.createdAt) ? -1 : 1; })
     .slice(0, max)
-    .map(toItem_);
+    .map(function (r) { return toItem_(r, uid); });
 }
 
 function toggleFavorite_(req) {
@@ -2029,7 +2194,7 @@ function getImage_(req) {
 function getRecipe_(req) {
   const s = requireUser_(req);
   const t = table_(SHEET_RECIPES);
-  return { recipe: toItem_(obj_(t, t.rows[ownRecipe_(t, String(s.user.id), req.recipeId)])) };
+  return { recipe: toItem_(obj_(t, t.rows[ownRecipe_(t, String(s.user.id), req.recipeId)]), String(s.user.id)) };
 }
 
 function ownRecipe_(t, uid, recipeId) {
@@ -2038,20 +2203,28 @@ function ownRecipe_(t, uid, recipeId) {
   return i;
 }
 
-function toItem_(row) {
+/** スプレッドシートの行 → 画面用。viewerUid は見ている人（持ち主以外には公開先などの内部情報を返さない） */
+function toItem_(row, viewerUid, ownerNick) {
   let data = {};
   try { data = JSON.parse(String(row.recipeDataJson || '{}')); } catch (e) { /* noop */ }
   const recipe = normalizeRecipe_(data.recipe || {});
-  return {
+  const mine = viewerUid === undefined || String(row.userId) === String(viewerUid);
+  const item = {
     id: String(row.id),
     title: String(row.title || recipe.title),
-    favorite: toBool_(row.favorite),
+    favorite: mine ? toBool_(row.favorite) : false,
     imageUrl: row.imageFileId ? imageUrl_(String(row.imageFileId)) : '',
     createdAt: toIso_(row.createdAt),
     recipe: recipe,
-    input: data.input || null,
-    source: data.source || { type: String(row.source || 'ai') }
+    input: mine ? (data.input || null) : null,
+    source: data.source || { type: String(row.source || 'ai') },
+    visibility: normVisibility_(row.visibility),
+    mine: mine,
+    web: String(row.userId) === WEB_USER_ID
   };
+  if (mine) item.shareTo = parseShareTo_(row.shareToJson);
+  else item.ownerNickname = String(row.userId) === WEB_USER_ID ? 'ネットのレシピ' : (ownerNick || '');
+  return item;
 }
 
 function imageUrl_(fileId) {
@@ -2220,6 +2393,9 @@ function setup() {
   ensureSheet_(ss, SHEET_RECIPES, RECIPE_HEADERS);
   ensureSheet_(ss, SHEET_SETTINGS, SETTINGS_HEADERS);
   ensureSheet_(ss, SHEET_MENUS, MENU_HEADERS);
+  ensureSheet_(ss, SHEET_GROUPS, GROUP_HEADERS);
+  ensureSheet_(ss, SHEET_EVENTS, EVENT_HEADERS);
+  ensureSheet_(ss, SHEET_CRAWL, CRAWL_HEADERS);
   ss.getSheets().forEach(function (sh) {
     const n = sh.getName();
     if ((n === 'シート1' || n === 'Sheet1') && sh.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(sh);
@@ -2233,11 +2409,16 @@ function setup() {
   subFolder_('recipes');
   subFolder_('images');
   subFolder_('menus');
+  subFolder_('events');
+  subFolder_('tts');
 
   Logger.log('スプレッドシート: ' + ss.getUrl());
   Logger.log('Driveフォルダ: https://drive.google.com/drive/folders/' + p.getProperty('FOLDER_ID'));
   Logger.log('メール残り送信数: ' + MailApp.getRemainingDailyQuota());
-  Logger.log(p.getProperty('GEMINI_API_KEY') ? 'GEMINI_API_KEY: 設定済み' : '⚠ GEMINI_API_KEY が未設定です');
+  ['GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3'].forEach(function (k, i) {
+    Logger.log('APIキー 第' + (i + 1) + '優先（' + k + '）: ' + (p.getProperty(k) ? '設定済み' : (i ? '未設定（任意）' : '⚠ 未設定です')));
+  });
+  Logger.log('ネットのレシピ自動収集を始めるには setupCrawler() を実行してください');
 }
 
 function ensureSheet_(ss, name, headers) {
@@ -2291,4 +2472,920 @@ function adminUnlock() {
   if (i < 0) { Logger.log('見つかりません'); return; }
   updateRow_(t, i, { failCount: 0, lockedUntil: '', updatedAt: nowIso_() });
   Logger.log('ロックを解除しました: ' + email);
+}
+
+/* =========================================================
+ * v3: 公開範囲・共有
+ *   private（非公開） / public（一般公開） / members（登録会員に公開） / specified（指定した会員だけ）
+ * ======================================================= */
+
+function normVisibility_(v) {
+  v = String(v || '').trim();
+  return VISIBILITIES.indexOf(v) >= 0 ? v : 'private';
+}
+
+function parseShareTo_(json) {
+  let o = {};
+  try { o = JSON.parse(String(json || '{}')) || {}; } catch (e) { o = {}; }
+  return sanitizeShareTo_(o);
+}
+
+function sanitizeShareTo_(o) {
+  o = o || {};
+  const ids = function (v, prefix) {
+    return cleanList_(Array.isArray(v) ? v : [], 100, 60).filter(function (x) { return x.indexOf(prefix) === 0; });
+  };
+  return { groups: ids(o.groups, 'g_'), users: ids(o.users, 'u_') };
+}
+
+/** ログインしていればユーザー、していなければ null（公開ページ用） */
+function optionalUser_(req) {
+  if (!req.token) return null;
+  try {
+    const s = verifyToken_(req.token);
+    if (toBool_(s.user.mustChangePassword)) return null;
+    return s.user;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** userId → ニックネーム */
+function nickMap_() {
+  const t = table_(SHEET_USERS);
+  const map = {};
+  t.rows.forEach(function (r) { map[String(r[t.idx.id])] = String(r[t.idx.nickname] || ''); });
+  map[WEB_USER_ID] = 'ネットのレシピ';
+  return map;
+}
+
+/** ownerId → { groupId: [memberId...] }（1リクエストの間だけ使う） */
+function groupIndex_() {
+  const t = table_(SHEET_GROUPS);
+  const idx = {};
+  t.rows.forEach(function (r) {
+    const owner = String(r[t.idx.ownerId]);
+    let members = [];
+    try { members = JSON.parse(String(r[t.idx.memberIdsJson] || '[]')) || []; } catch (e) { members = []; }
+    (idx[owner] = idx[owner] || {})[String(r[t.idx.id])] = members.map(String);
+  });
+  return idx;
+}
+
+/** 見ている人（viewerUid：未ログインは ''）が見てよいか */
+function canView_(ownerId, visibility, shareToJson, viewerUid, gidx) {
+  ownerId = String(ownerId);
+  if (viewerUid && ownerId === viewerUid) return true;
+  const v = normVisibility_(visibility);
+  if (v === 'public') return true;
+  if (!viewerUid) return false;
+  if (v === 'members') return true;
+  if (v !== 'specified') return false;
+  const to = parseShareTo_(shareToJson);
+  if (to.users.indexOf(viewerUid) >= 0) return true;
+  const groups = (gidx || groupIndex_())[ownerId] || {};
+  return to.groups.some(function (g) { return (groups[g] || []).indexOf(viewerUid) >= 0; });
+}
+
+/**
+ * みんなの公開（レシピ・献立）一覧
+ *   kind: recipe / menu
+ *   scope（recipe）: members（会員が公開したもの） / web（ネットから集めたもの） / all
+ */
+function listShared_(req) {
+  const viewer = optionalUser_(req);
+  const vid = viewer ? String(viewer.id) : '';
+  const kind = req.kind === 'menu' ? 'menu' : 'recipe';
+  const scope = ['members', 'web', 'all'].indexOf(req.scope) >= 0 ? req.scope : 'members';
+  const q = cleanText_(req.q, 40).toLowerCase();
+  const offset = Math.max(0, parseInt(req.offset, 10) || 0);
+  const gidx = groupIndex_();
+  const nicks = nickMap_();
+
+  if (kind === 'menu') {
+    const t = table_(SHEET_MENUS);
+    const list = t.rows.map(function (r) { return obj_(t, r); }).filter(function (m) {
+      return String(m.userId) !== vid && normVisibility_(m.visibility) !== 'private'
+        && canView_(m.userId, m.visibility, m.shareToJson, vid, gidx)
+        && (!q || String(m.title).toLowerCase().indexOf(q) >= 0);
+    }).sort(function (a, b) { return String(b.startDate) < String(a.startDate) ? -1 : 1; });
+    return {
+      items: list.slice(offset, offset + SHARE_PAGE).map(function (m) {
+        return {
+          id: String(m.id), title: String(m.title), startDate: String(m.startDate), endDate: String(m.endDate),
+          ownerNickname: nicks[String(m.userId)] || '', visibility: normVisibility_(m.visibility)
+        };
+      }),
+      total: list.length, hasMore: offset + SHARE_PAGE < list.length, loggedIn: !!viewer
+    };
+  }
+
+  const t = table_(SHEET_RECIPES);
+  const c = t.idx;
+  const hits = [];
+  t.rows.forEach(function (r) {
+    const owner = String(r[c.userId]);
+    if (owner === vid) return;
+    const isWeb = owner === WEB_USER_ID;
+    if (scope === 'web' && !isWeb) return;
+    if (scope === 'members' && isWeb) return;
+    const vis = normVisibility_(r[c.visibility]);
+    if (vis === 'private') return;
+    if (!canView_(owner, vis, r[c.shareToJson], vid, gidx)) return;
+    if (q) {
+      const hay = (String(r[c.title]) + ' ' + String(r[c.keywords] || '')).toLowerCase();
+      if (q.split(/\s+/).some(function (w) { return w && hay.indexOf(w) < 0; })) return;
+    }
+    hits.push(r);
+  });
+  hits.sort(function (a, b) { return toIso_(b[c.createdAt]) < toIso_(a[c.createdAt]) ? -1 : 1; });
+  return {
+    items: hits.slice(offset, offset + SHARE_PAGE).map(function (r) {
+      return toItem_(obj_(t, r), vid, nicks[String(r[c.userId])]);
+    }),
+    total: hits.length, hasMore: offset + SHARE_PAGE < hits.length, loggedIn: !!viewer
+  };
+}
+
+/** 共有リンク（LINEなど）から開いたとき：kind=recipe/menu/event, id */
+function getShared_(req) {
+  const viewer = optionalUser_(req);
+  const vid = viewer ? String(viewer.id) : '';
+  const id = cleanText_(req.id, 60);
+  const kind = ['recipe', 'menu', 'event'].indexOf(req.kind) >= 0 ? req.kind : 'recipe';
+  const sheet = { recipe: SHEET_RECIPES, menu: SHEET_MENUS, event: SHEET_EVENTS }[kind];
+  const t = table_(sheet);
+  const i = findRow_(t, 'id', id);
+  if (i < 0) fail_('見つかりませんでした（削除された可能性があります）');
+  const row = obj_(t, t.rows[i]);
+  if (!canView_(row.userId, row.visibility, row.shareToJson, vid, null)) {
+    const v = normVisibility_(row.visibility);
+    if (!vid && (v === 'members' || v === 'specified')) fail_('会員に公開されています。ログインすると見られます', 'LOGIN');
+    fail_('このページは公開されていないため見られません');
+  }
+  const nick = nickMap_()[String(row.userId)] || '';
+  if (kind === 'recipe') return { kind: kind, recipe: toItem_(row, vid, nick) };
+  if (kind === 'event') return { kind: kind, event: eventItem_(row, vid, nick) };
+  let plan = null;
+  try { plan = JSON.parse(String(row.planJson || 'null')); } catch (e) { plan = null; }
+  if (!plan && row.driveFileId) {
+    try { plan = JSON.parse(DriveApp.getFileById(String(row.driveFileId)).getBlob().getDataAsString('UTF-8')); } catch (e) { plan = null; }
+  }
+  return {
+    kind: kind,
+    menu: {
+      id: String(row.id), title: String(row.title), startDate: String(row.startDate), endDate: String(row.endDate),
+      ownerNickname: nick, mine: String(row.userId) === vid, visibility: normVisibility_(row.visibility), plan: plan
+    }
+  };
+}
+
+/** 人のレシピ（またはネットのレシピ）を自分のレシピに保存（非公開で保存） */
+function copySharedRecipe_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const t = table_(SHEET_RECIPES);
+  const i = findRow_(t, 'id', cleanText_(req.recipeId, 60));
+  if (i < 0) fail_('レシピが見つかりません');
+  const row = obj_(t, t.rows[i]);
+  if (!canView_(row.userId, row.visibility, row.shareToJson, uid, null)) fail_('このレシピは公開されていません');
+  if (String(row.userId) === uid) fail_('自分のレシピです');
+  const item = toItem_(row, uid, nickMap_()[String(row.userId)]);
+  const src = item.source || {};
+  const source = {
+    type: 'shared', fromId: item.id, ownerNickname: item.ownerNickname || '',
+    url: src.url || '', siteName: src.siteName || '', pageTitle: src.pageTitle || ''
+  };
+  const saved = saveRecipes_(uid, [{ recipe: item.recipe, input: null, source: source, visibility: 'private' }]);
+  return { recipe: saved[0] };
+}
+
+/**
+ * ネットから集めたレシピ（材料とリンクだけを保存）をもとに、AIが自分の作り方を考えて自分のレシピに保存する。
+ * 元のページの手順文は使わず、料理名と材料から新しく作る。
+ */
+function webRecipeToMine_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const t = table_(SHEET_RECIPES);
+  const i = findRow_(t, 'id', cleanText_(req.recipeId, 60));
+  if (i < 0) fail_('レシピが見つかりません');
+  const row = obj_(t, t.rows[i]);
+  if (String(row.userId) !== WEB_USER_ID) fail_('ネットのレシピではありません');
+  const item = toItem_(row, uid);
+  checkRateLimit_(uid, { bucket: 'gen' });
+  const r = item.recipe;
+  const L = [];
+  L.push('あなたは日本の家庭料理にくわしい料理研究家です。');
+  L.push('次の料理名と材料をもとに、家庭で作りやすい作り方を、あなた自身の言葉で新しく考えてください。');
+  L.push('分量は材料に書かれたものを使い、足りない調味料は一般的な量で補ってください。前置きや説明文は不要です。');
+  L.push('');
+  L.push('## 料理名');
+  L.push(r.title);
+  L.push('## 材料');
+  r.ingredients.forEach(function (x) { L.push('- ' + x.name + (x.amount ? '　' + x.amount : '')); });
+  if (r.servings) L.push('## 人数\n' + r.servings + '人分');
+  L.push('');
+  L.push('## ルール');
+  L.push('- recipes は1品だけ。ingredients の fromFridge はすべて true');
+  L.push('- steps は1手順1文〜2文、5〜8手順');
+  L.push('- difficulty は「かんたん」「ふつう」「ちょっと手間」のいずれか');
+  if (req.useFamilyAvoid) {
+    const hh = readSettings_(uid).household;
+    const avoid = avoidLines_(hh, null);
+    if (avoid.length) { L.push('- 次の食材は絶対に使わない（代わりのもので作る）:'); avoid.forEach(function (a) { L.push('  - ' + a); }); }
+  }
+  const out = callGemini_(L.join('\n'), RECIPE_SCHEMA);
+  const recipe = (out && out.recipes || []).map(normalizeRecipe_).filter(function (x) { return x.title && x.steps.length; })[0];
+  if (!recipe) fail_('作り方を作れませんでした。もう一度お試しください');
+  const src = item.source || {};
+  const saved = saveRecipes_(uid, [{
+    recipe: recipe, input: null, visibility: 'private',
+    source: { type: 'ai', basedOn: { title: r.title, url: src.url || '', siteName: src.siteName || '' } }
+  }]);
+  return { recipe: saved[0] };
+}
+
+/** 公開の管理：自分のレシピ・献立・イベントの公開範囲を一覧で返す */
+function myShareList_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const pick = function (sheet, mapFn) {
+    const t = table_(sheet);
+    return t.rows.filter(function (r) { return String(r[t.idx.userId]) === uid; })
+      .map(function (r) { return mapFn(obj_(t, r)); })
+      .sort(function (a, b) { return String(b.sortKey) < String(a.sortKey) ? -1 : 1; });
+  };
+  return {
+    recipes: pick(SHEET_RECIPES, function (o) {
+      return { id: String(o.id), title: String(o.title), source: String(o.source || 'ai'), visibility: normVisibility_(o.visibility),
+        shareTo: parseShareTo_(o.shareToJson), sortKey: toIso_(o.createdAt), date: toIso_(o.createdAt) };
+    }),
+    menus: pick(SHEET_MENUS, function (o) {
+      return { id: String(o.id), title: String(o.title), visibility: normVisibility_(o.visibility),
+        shareTo: parseShareTo_(o.shareToJson), sortKey: String(o.startDate), date: String(o.startDate) };
+    }),
+    events: pick(SHEET_EVENTS, function (o) {
+      return { id: String(o.id), title: String(o.title), visibility: normVisibility_(o.visibility),
+        shareTo: parseShareTo_(o.shareToJson), sortKey: String(o.date), date: String(o.date) };
+    }),
+    defaults: readSettings_(uid).shareDefaults
+  };
+}
+
+/** 公開範囲の変更（まとめて変更も可）: kind, ids[], visibility, shareTo */
+function setVisibility_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const sheet = { recipe: SHEET_RECIPES, menu: SHEET_MENUS, event: SHEET_EVENTS }[req.kind];
+  if (!sheet) fail_('種類が正しくありません');
+  const vis = normVisibility_(req.visibility);
+  const shareTo = sanitizeShareTo_(req.shareTo);
+  if (vis === 'specified' && !shareTo.groups.length && !shareTo.users.length) {
+    fail_('公開する相手（グループか会員）を1つ以上選んでください');
+  }
+  const ids = cleanList_(Array.isArray(req.ids) ? req.ids : [req.id], 300, 60);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const t = table_(sheet);
+    const now = nowIso_();
+    let n = 0;
+    ids.forEach(function (id) {
+      const i = findRow_(t, 'id', id);
+      if (i < 0 || String(t.rows[i][t.idx.userId]) !== uid) return;
+      updateRow_(t, i, { visibility: vis, shareToJson: vis === 'specified' ? JSON.stringify(shareTo) : '', updatedAt: now });
+      n++;
+    });
+    return { updated: n, visibility: vis, shareTo: vis === 'specified' ? shareTo : { groups: [], users: [] } };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ---------- 公開相手のグループ（家族・友人など） ---------- */
+
+function listGroups_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const nicks = nickMap_();
+  const t = table_(SHEET_GROUPS);
+  return {
+    groups: t.rows.filter(function (r) { return String(r[t.idx.ownerId]) === uid; }).map(function (r) {
+      const o = obj_(t, r);
+      let ids = [];
+      try { ids = JSON.parse(String(o.memberIdsJson || '[]')) || []; } catch (e) { ids = []; }
+      return {
+        id: String(o.id), name: String(o.name),
+        members: ids.filter(function (m) { return nicks[m] !== undefined; }).map(function (m) { return { id: m, nickname: nicks[m] }; })
+      };
+    })
+  };
+}
+
+function saveGroup_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const name = cleanText_(req.name, 20);
+  if (!name) fail_('グループの名前を入れてください（例：家族、友人）');
+  const nicks = nickMap_();
+  const members = cleanList_(req.memberIds, 50, 60).filter(function (m) { return m !== uid && m !== WEB_USER_ID && nicks[m] !== undefined; });
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const t = table_(SHEET_GROUPS);
+    const now = nowIso_();
+    let id = cleanText_(req.id, 60);
+    let i = id ? findRow_(t, 'id', id) : -1;
+    if (i >= 0 && String(t.rows[i][t.idx.ownerId]) !== uid) i = -1;
+    if (i >= 0) {
+      updateRow_(t, i, { name: name, memberIdsJson: JSON.stringify(members), updatedAt: now });
+    } else {
+      const count = t.rows.filter(function (r) { return String(r[t.idx.ownerId]) === uid; }).length;
+      if (count >= 20) fail_('グループは20個までです');
+      id = 'g_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20);
+      appendRows_(t, [{ id: id, ownerId: uid, name: name, memberIdsJson: JSON.stringify(members), createdAt: now, updatedAt: now }]);
+    }
+    return { group: { id: id, name: name, members: members.map(function (m) { return { id: m, nickname: nicks[m] }; }) } };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deleteGroup_(req) {
+  const s = requireUser_(req);
+  const t = table_(SHEET_GROUPS);
+  const i = findRow_(t, 'id', cleanText_(req.id, 60));
+  if (i < 0 || String(t.rows[i][t.idx.ownerId]) !== String(s.user.id)) fail_('グループが見つかりません');
+  t.sh.deleteRow(i + 2);
+  return { id: String(req.id) };
+}
+
+/** 公開相手に追加する会員を、メールアドレスで探す（1時間30回まで） */
+function findMember_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const cache = CacheService.getScriptCache();
+  const key = 'find:' + uid + ':' + Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMMddHH');
+  const n = parseInt(cache.get(key) || '0', 10);
+  if (n >= 30) fail_('検索の回数が多すぎます。時間をおいてお試しください');
+  cache.put(key, String(n + 1), 3700);
+  const email = normEmail_(req.email);
+  if (!isEmail_(email)) fail_('メールアドレスの形式が正しくありません');
+  const t = table_(SHEET_USERS);
+  const i = findRow_(t, 'email', email);
+  if (i < 0 || String(t.rows[i][t.idx.status]) === 'disabled') fail_('このメールアドレスの会員は見つかりませんでした。先に会員登録してもらってください');
+  const u = obj_(t, t.rows[i]);
+  if (String(u.id) === uid) fail_('ご自身のメールアドレスです');
+  return { member: { id: String(u.id), nickname: String(u.nickname) } };
+}
+
+/* =========================================================
+ * v3: 料理イベント（持ち寄り会・料理教室・試食会など）
+ * ======================================================= */
+
+function eventItem_(o, viewerUid, ownerNick) {
+  const mine = !!viewerUid && String(o.userId) === viewerUid;
+  const item = {
+    id: String(o.id), title: String(o.title), date: String(o.date), startTime: String(o.startTime || ''),
+    endTime: String(o.endTime || ''), place: String(o.place || ''), address: String(o.address || ''),
+    fee: String(o.fee || ''), capacity: String(o.capacity || ''), detail: String(o.detail || ''),
+    contact: String(o.contact || ''), url: String(o.url || ''),
+    imageUrl: o.imageFileId ? imageUrl_(String(o.imageFileId)) : '',
+    visibility: normVisibility_(o.visibility), mine: mine, ownerNickname: ownerNick || '',
+    createdAt: toIso_(o.createdAt)
+  };
+  if (mine) item.shareTo = parseShareTo_(o.shareToJson);
+  return item;
+}
+
+function listEvents_(req) {
+  const viewer = optionalUser_(req);
+  const vid = viewer ? String(viewer.id) : '';
+  const t = table_(SHEET_EVENTS);
+  const gidx = groupIndex_();
+  const nicks = nickMap_();
+  const all = t.rows.map(function (r) { return obj_(t, r); })
+    .filter(function (o) { return canView_(o.userId, o.visibility, o.shareToJson, vid, gidx); })
+    .map(function (o) { return eventItem_(o, vid, nicks[String(o.userId)]); })
+    .sort(function (a, b) { return (a.date + a.startTime) < (b.date + b.startTime) ? -1 : 1; });
+  return {
+    mine: all.filter(function (e) { return e.mine; }),
+    others: all.filter(function (e) { return !e.mine; }),
+    loggedIn: !!viewer
+  };
+}
+
+function saveEvent_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const e = req.event || {};
+  const title = cleanText_(e.title, 60);
+  if (!title) fail_('イベント名を入れてください');
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(e.date || '')) ? String(e.date) : '';
+  if (!date) fail_('日付を入れてください');
+  const time = function (v) { return /^\d{1,2}:\d{2}$/.test(String(v || '')) ? String(v) : ''; };
+  const url = /^https?:\/\//i.test(String(e.url || '')) ? cleanText_(e.url, 500) : '';
+  const defaults = readSettings_(uid).shareDefaults;
+  const vis = e.visibility ? normVisibility_(e.visibility) : defaults.event;
+  const shareTo = sanitizeShareTo_(e.shareTo);
+  if (vis === 'specified' && !shareTo.groups.length && !shareTo.users.length) fail_('公開する相手を1つ以上選んでください');
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const t = table_(SHEET_EVENTS);
+    const now = nowIso_();
+    let i = e.id ? findRow_(t, 'id', cleanText_(e.id, 60)) : -1;
+    if (i >= 0 && String(t.rows[i][t.idx.userId]) !== uid) fail_('イベントが見つかりません');
+    const row = {
+      title: title, date: date, startTime: time(e.startTime), endTime: time(e.endTime),
+      place: cleanText_(e.place, 80), address: cleanText_(e.address, 120), fee: cleanText_(e.fee, 40),
+      capacity: cleanText_(e.capacity, 30), detail: cleanMultiline_(e.detail, 2000), contact: cleanText_(e.contact, 120),
+      url: url, visibility: vis, shareToJson: vis === 'specified' ? JSON.stringify(shareTo) : '', updatedAt: now
+    };
+    const oldImage = i >= 0 ? String(t.rows[i][t.idx.imageFileId] || '') : '';
+    if (req.image) {
+      const img = parseDataUrl_(req.image);
+      const file = subFolder_('events').createFile(Utilities.newBlob(img.bytes, img.mime, 'ev_' + Date.now() + '.' + img.ext));
+      try { file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW); } catch (err) { /* noop */ }
+      row.imageFileId = file.getId();
+      trashFile_(oldImage);
+    } else if (req.removeImage) {
+      row.imageFileId = '';
+      trashFile_(oldImage);
+    }
+    let id;
+    if (i >= 0) {
+      id = String(t.rows[i][t.idx.id]);
+      updateRow_(t, i, row);
+    } else {
+      id = 'ev_' + Utilities.getUuid().replace(/-/g, '').slice(0, 24);
+      row.id = id; row.userId = uid; row.createdAt = now;
+      appendRows_(t, [row]);
+    }
+    const t2 = table_(SHEET_EVENTS);
+    return { event: eventItem_(obj_(t2, t2.rows[findRow_(t2, 'id', id)]), uid, String(s.user.nickname)) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deleteEvent_(req) {
+  const s = requireUser_(req);
+  const t = table_(SHEET_EVENTS);
+  const i = findRow_(t, 'id', cleanText_(req.id, 60));
+  if (i < 0 || String(t.rows[i][t.idx.userId]) !== String(s.user.id)) fail_('イベントが見つかりません');
+  trashFile_(t.rows[i][t.idx.imageFileId]);
+  t.sh.deleteRow(i + 2);
+  return { id: String(req.id) };
+}
+
+const EVENT_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    found: { type: 'BOOLEAN' },
+    title: { type: 'STRING' }, date: { type: 'STRING' }, startTime: { type: 'STRING' }, endTime: { type: 'STRING' },
+    place: { type: 'STRING' }, address: { type: 'STRING' }, fee: { type: 'STRING' }, capacity: { type: 'STRING' },
+    detail: { type: 'STRING' }, contact: { type: 'STRING' }, url: { type: 'STRING' }
+  },
+  required: ['found', 'title', 'date', 'startTime', 'endTime', 'place', 'address', 'fee', 'capacity', 'detail', 'contact', 'url']
+};
+
+/** チラシ・ポスター・案内の写真からイベントの内容を読み取る（保存はしない。画面で確認してから保存） */
+function readEventImage_(req) {
+  const s = requireUser_(req);
+  const images = (Array.isArray(req.images) ? req.images : [req.image]).filter(Boolean).slice(0, 3);
+  if (!images.length) fail_('写真を選んでください');
+  checkRateLimit_(String(s.user.id), { bucket: 'imp' });
+  const today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+  const parts = images.map(function (d) {
+    const img = parseDataUrl_(d);
+    return { inlineData: { mimeType: img.mime, data: Utilities.base64Encode(img.bytes) } };
+  });
+  parts.push({ text: [
+    'この写真は、料理教室・持ち寄り会・試食会・マルシェなどのイベントのチラシ、ポスター、案内状、またはイベントの様子です。',
+    '写っている文字から、イベントの内容を読み取ってください。書かれていないことは空文字にし、推測で作らないでください。',
+    '- date は YYYY-MM-DD。年が書かれていなければ、今日（' + today + '）以降でいちばん近い日付',
+    '- startTime / endTime は HH:MM（24時間）',
+    '- detail は内容・持ち物・申し込み方法などを、写真の文字をもとに300字以内で',
+    '- イベントの情報が読み取れない写真なら found を false'
+  ].join('\n') });
+  const out = callGemini_(parts, EVENT_SCHEMA) || {};
+  if (!out.found) fail_('写真からイベントの内容を読み取れませんでした。文字がはっきり写った写真でお試しください');
+  return {
+    event: {
+      title: cleanText_(out.title, 60), date: /^\d{4}-\d{2}-\d{2}$/.test(out.date || '') ? out.date : '',
+      startTime: cleanText_(out.startTime, 5), endTime: cleanText_(out.endTime, 5), place: cleanText_(out.place, 80),
+      address: cleanText_(out.address, 120), fee: cleanText_(out.fee, 40), capacity: cleanText_(out.capacity, 30),
+      detail: cleanMultiline_(out.detail, 2000), contact: cleanText_(out.contact, 120),
+      url: /^https?:\/\//.test(out.url || '') ? cleanText_(out.url, 500) : ''
+    }
+  };
+}
+
+/* =========================================================
+ * v3: Gemini TTS（読み上げ）
+ *   読み上げる文章だけを送り、「〜で読み上げてください」のような指示文は送らない
+ *   （TTSモデルは指示文まで声に出してしまうことがあるため）。声の種類は speechConfig で指定する。
+ *   同じ文章・同じ声は Drive の tts フォルダに保存して再利用する。
+ * ======================================================= */
+
+function ttsCleanText_(text) {
+  let t = String(text || '').replace(/\s+/g, ' ').trim();
+  // 先頭に付いた読み上げ指示（例：「明るい声で読み上げてください：」「次の文章を読んでください。」）を取り除く
+  for (let k = 0; k < 2; k++) {
+    t = t.replace(/^[「『"]?[^。：:]{0,40}?(読み上げ|読んで|ナレーション|朗読|話して|言って)(て)?(ください|下さい|してください|して下さい)?[。：:、！!\s]*/, '')
+      .replace(/^(以下|次)の(文章|テキスト|内容)を?[^。：:]{0,20}[。：:]\s*/, '')
+      .trim();
+  }
+  return t.replace(/[#*_`>]/g, '').slice(0, MAX_TTS_CHARS);
+}
+
+function tts_(req) {
+  const s = requireUser_(req);
+  const text = ttsCleanText_(req.text);
+  if (!text) fail_('読み上げる文章がありません');
+  const voice = TTS_VOICES.indexOf(req.voice) >= 0 ? req.voice : (prop_('TTS_VOICE') || 'Kore');
+  const hash = toHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, voice + '|' + text, Utilities.Charset.UTF_8));
+  const name = 'tts_' + hash + '.wav';
+  const folder = subFolder_('tts');
+  const found = folder.getFilesByName(name);
+  if (found.hasNext()) {
+    return { audio: Utilities.base64Encode(found.next().getBlob().getBytes()), mime: 'audio/wav', cached: true };
+  }
+  checkRateLimit_(String(s.user.id), { bucket: 'tts' });
+
+  const models = [prop_('TTS_MODEL')].concat(TTS_MODEL_CHAIN).filter(Boolean);
+  const r = withGeminiKeys_(function (key) {
+    let last = { ok: false, error: '読み上げの音声を作れませんでした' };
+    for (let m = 0; m < models.length; m++) {
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(models[m]) + ':generateContent';
+      let res;
+      try {
+        res = UrlFetchApp.fetch(url, {
+          method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+          headers: { 'x-goog-api-key': key },
+          payload: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: text }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } }
+            }
+          })
+        });
+      } catch (e) { last = { ok: false, error: 'AIに接続できませんでした' }; continue; }
+      const code = res.getResponseCode();
+      const body = res.getContentText();
+      let msg = '';
+      try { msg = JSON.parse(body).error.message || ''; } catch (e) { /* noop */ }
+      if (code === 200) {
+        let data = null;
+        try { data = JSON.parse(body); } catch (e) { /* noop */ }
+        const parts = (data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+        const audio = parts.filter(function (p) { return p.inlineData && p.inlineData.data; })[0];
+        if (audio) return { ok: true, pcm: audio.inlineData.data, mime: audio.inlineData.mimeType || '', model: models[m] };
+        last = { ok: false, error: '読み上げの音声が返ってきませんでした' };
+        continue;
+      }
+      if (/API key/i.test(msg) && code >= 400 && code < 500) return { ok: false, keyProblem: true, error: 'Gemini APIキーが正しくありません（管理者向け）' };
+      if (code === 429 && /quota|exceeded|exhausted|billing/i.test(msg)) return { ok: false, keyProblem: true, error: '読み上げの利用上限に達しました' };
+      console.warn('TTS error', code, models[m], msg);
+      last = { ok: false, error: '読み上げの音声を作れませんでした（' + code + '）' };
+    }
+    return last;
+  });
+  if (!r.ok) fail_(r.error + '。端末の読み上げ機能に切り替えます', 'TTS_FAIL');
+
+  const rate = parseInt(((r.mime || '').match(/rate=(\d+)/) || [])[1] || '24000', 10);
+  const pcm = Utilities.base64Decode(r.pcm);
+  const wav = pcmToWav_(pcm, rate);
+  try { folder.createFile(Utilities.newBlob(wav, 'audio/wav', name)); } catch (e) { /* 保存できなくても再生はできる */ }
+  return { audio: Utilities.base64Encode(wav), mime: 'audio/wav', cached: false, ttsModel: r.model };
+}
+
+/** 16bit モノラル PCM に WAV ヘッダーを付ける */
+function pcmToWav_(pcm, rate) {
+  const len = pcm.length;
+  const h = [];
+  const str = function (s) { for (let i = 0; i < s.length; i++) h.push(s.charCodeAt(i)); };
+  const u32 = function (n) { h.push(n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255); };
+  const u16 = function (n) { h.push(n & 255, (n >> 8) & 255); };
+  str('RIFF'); u32(36 + len); str('WAVE'); str('fmt '); u32(16); u16(1); u16(1); u32(rate); u32(rate * 2); u16(2); u16(16);
+  str('data'); u32(len);
+  const signed = h.map(function (b) { return b > 127 ? b - 256 : b; });
+  return signed.concat(Array.prototype.slice.call(pcm));
+}
+
+/* =========================================================
+ * v3: 料理のふるさと（Google Earth Studio 用の場所）
+ * ======================================================= */
+
+const PLACE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    found: { type: 'BOOLEAN' }, place: { type: 'STRING' }, region: { type: 'STRING' },
+    lat: { type: 'NUMBER' }, lng: { type: 'NUMBER' }, story: { type: 'STRING' }
+  },
+  required: ['found', 'place', 'region', 'lat', 'lng', 'story']
+};
+
+function dishPlace_(req) {
+  const s = requireUser_(req);
+  const title = cleanText_(req.title, 60);
+  if (!title) fail_('料理名がありません');
+  const cache = CacheService.getScriptCache();
+  const ck = 'place:' + toHex_(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, title, Utilities.Charset.UTF_8));
+  const hit = cache.get(ck);
+  if (hit) return JSON.parse(hit);
+  checkRateLimit_(String(s.user.id), { bucket: 'gen', skipCooldown: true });
+  const out = callGemini_([
+    '料理「' + title + '」' + (req.genre ? '（ジャンル：' + cleanText_(req.genre, 20) + '）' : '') + 'の発祥の地、または特にゆかりの深い場所を1か所答えてください。',
+    '- place は地名（例：「大阪・道頓堀」「イタリア・ナポリ」）、region は都道府県名または国名',
+    '- lat / lng はその場所の緯度・経度（小数）',
+    '- story は、その土地とこの料理の関係を、ナレーションでそのまま読める話し言葉で80〜120字。前置き（「〜を紹介します」「読み上げてください」など）は入れない',
+    '- 一般的な家庭料理で特定の場所がない場合は、材料の主な産地などゆかりのある場所でよい。どうしても無い場合は found を false'
+  ].join('\n'), PLACE_SCHEMA) || {};
+  if (!out.found || !isFinite(out.lat) || !isFinite(out.lng)) fail_('この料理のゆかりの地は見つかりませんでした');
+  const result = {
+    place: cleanText_(out.place, 60), region: cleanText_(out.region, 40),
+    lat: Math.max(-90, Math.min(90, Number(out.lat))), lng: Math.max(-180, Math.min(180, Number(out.lng))),
+    story: ttsCleanText_(out.story).slice(0, 200)
+  };
+  cache.put(ck, JSON.stringify(result), 21600);
+  return result;
+}
+
+/* =========================================================
+ * v3: ネットのレシピ自動収集（1日100件・合計2000件まで）
+ *   - Gemini の Google検索で、家庭料理のレシピページを探す
+ *   - robots.txt で禁止されていないページだけを読み、schema.org の Recipe 構造化データがあるものだけ保存
+ *   - 保存するのは「料理名・材料と分量・調理時間・人数・出典リンク」だけ。手順の文章や写真は保存しない
+ *     （作り方は出典サイトで見るか、「AIで作り方を考える」で自分のレシピとして作る）
+ *   - setupCrawler() で1時間ごとのトリガーを登録。stopCrawler() で停止
+ * ======================================================= */
+
+const CRAWL_THEMES = [
+  'キャベツ', '大根', '白菜', 'じゃがいも', '玉ねぎ', 'にんじん', 'なす', 'ピーマン', 'トマト', 'きゅうり', 'ほうれん草', '小松菜',
+  'ブロッコリー', 'きのこ', 'もやし', '豆腐', '厚揚げ', '卵', '鶏むね肉', '鶏もも肉', '豚こま肉', '豚バラ肉', 'ひき肉', '鮭', 'さば缶',
+  'ツナ缶', 'ちくわ', 'さつまいも', 'かぼちゃ', 'れんこん', 'ごぼう', '長ねぎ', 'ニラ', 'ベーコン', 'ウインナー', '納豆', 'しめじ', 'えのき'
+];
+const CRAWL_STYLES = ['簡単', '作り置き', '時短', '節約', 'お弁当', '副菜', '主菜', 'スープ', '炒め物', '煮物', 'サラダ', '和え物'];
+
+function setupCrawler() {
+  stopCrawler();
+  ScriptApp.newTrigger('crawlRecipes').timeBased().everyHours(1).create();
+  ensureSheet_(ss_(), SHEET_CRAWL, CRAWL_HEADERS);
+  Logger.log('ネットのレシピ自動収集を1時間ごとに実行します（1日' + crawlDailyLimit_() + '件・合計' + crawlTotalLimit_() + '件まで）');
+}
+
+function stopCrawler() {
+  ScriptApp.getProjectTriggers().forEach(function (tr) {
+    if (tr.getHandlerFunction() === 'crawlRecipes') ScriptApp.deleteTrigger(tr);
+  });
+}
+
+function crawlDailyLimit_() { return Math.min(CRAWL_DAILY_LIMIT, parseInt(prop_('CRAWL_DAILY_LIMIT') || CRAWL_DAILY_LIMIT, 10)); }
+function crawlTotalLimit_() { return Math.min(CRAWL_TOTAL_LIMIT, parseInt(prop_('CRAWL_TOTAL_LIMIT') || CRAWL_TOTAL_LIMIT, 10)); }
+
+function crawlCounts_() {
+  const t = table_(SHEET_RECIPES);
+  const today = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd');
+  let total = 0;
+  let day = 0;
+  t.rows.forEach(function (r) {
+    if (String(r[t.idx.userId]) !== WEB_USER_ID) return;
+    total++;
+    const c = r[t.idx.createdAt];
+    const d = c ? Utilities.formatDate(new Date(c instanceof Date ? c : String(c)), 'Asia/Tokyo', 'yyyy-MM-dd') : '';
+    if (d === today) day++;
+  });
+  return { total: total, today: day };
+}
+
+function crawlStatus_(req) {
+  requireUser_(req);
+  const c = crawlCounts_();
+  const running = ScriptApp.getProjectTriggers().some(function (tr) { return tr.getHandlerFunction() === 'crawlRecipes'; });
+  return { total: c.total, today: c.today, dailyLimit: crawlDailyLimit_(), totalLimit: crawlTotalLimit_(), running: running };
+}
+
+/** エディタから手動で1回だけ実行（動作確認用） */
+function crawlNow() { crawlRecipes(); }
+
+function crawlRecipes() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  const started = Date.now();
+  try {
+    REQUEST_MODEL_ = 'auto';
+    REQUEST_THINKING_ = 'low';
+    const counts = crawlCounts_();
+    const room = Math.min(CRAWL_PER_RUN, crawlDailyLimit_() - counts.today, crawlTotalLimit_() - counts.total);
+    if (room <= 0) { console.log('自動収集：上限に達しています', JSON.stringify(counts)); return; }
+
+    const p = PropertiesService.getScriptProperties();
+    let queue = [];
+    try { queue = JSON.parse(p.getProperty('CRAWL_QUEUE') || '[]') || []; } catch (e) { queue = []; }
+    const log = table_(SHEET_CRAWL);
+    const seen = {};
+    log.rows.forEach(function (r) { seen[String(r[log.idx.url])] = true; });
+    const rt = table_(SHEET_RECIPES);
+    rt.rows.forEach(function (r) { if (String(r[rt.idx.userId]) === WEB_USER_ID && r[rt.idx.sourceUrl]) seen[String(r[rt.idx.sourceUrl])] = true; });
+    queue = queue.filter(function (u) { return !seen[canonicalUrl_(u)]; });
+
+    if (queue.length < room) {
+      const found = crawlDiscover_();
+      found.forEach(function (u) { if (!seen[canonicalUrl_(u)] && queue.indexOf(u) < 0) queue.push(u); });
+    }
+
+    let saved = 0;
+    const logs = [];
+    while (queue.length && saved < room && Date.now() - started < 270000) {
+      const raw = queue.shift();
+      if (seen[canonicalUrl_(raw)]) continue;
+      const r = crawlOne_(raw, seen);
+      if (r.url) seen[r.url] = true;
+      seen[canonicalUrl_(raw)] = true;
+      logs.push({ url: r.url || raw, status: r.status, title: r.title || '', recipeId: r.recipeId || '', at: nowIso_() });
+      if (r.status === 'saved') saved++;
+    }
+    appendRows_(table_(SHEET_CRAWL), logs);
+    p.setProperty('CRAWL_QUEUE', JSON.stringify(queue.slice(0, 60)));
+    console.log('自動収集：' + saved + '件保存（残りの候補 ' + queue.length + '件）');
+  } catch (e) {
+    console.error('自動収集でエラー', (e && e.stack) || e);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Gemini の Google検索でレシピページの候補URLを集める */
+function crawlDiscover_() {
+  const theme = CRAWL_THEMES[Math.floor(Math.random() * CRAWL_THEMES.length)];
+  const style = CRAWL_STYLES[Math.floor(Math.random() * CRAWL_STYLES.length)];
+  const prompt = [
+    '「' + theme + '」を使った「' + style + '」の家庭料理レシピを、Google検索で日本語のレシピサイトから探してください。',
+    '1つのレシピだけが載っている個別ページのURLを12件、1行に1つずつ、URLだけを出力してください。',
+    'まとめ記事・ランキング・動画・SNS・ログインが必要なページは除いてください。'
+  ].join('\n');
+  const chain = modelChain_();
+  const r = withGeminiKeys_(function (key) {
+    let last = { ok: false };
+    for (let m = 0; m < chain.length; m++) {
+      const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(chain[m]) + ':generateContent';
+      let res;
+      try {
+        res = UrlFetchApp.fetch(url, {
+          method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+          headers: { 'x-goog-api-key': key },
+          payload: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], tools: [{ google_search: {} }] })
+        });
+      } catch (e) { continue; }
+      const code = res.getResponseCode();
+      const body = res.getContentText();
+      let msg = '';
+      try { msg = JSON.parse(body).error.message || ''; } catch (e) { /* noop */ }
+      if (code === 200) {
+        const data = JSON.parse(body);
+        const cand = (data.candidates || [])[0] || {};
+        const text = ((cand.content && cand.content.parts) || []).map(function (x) { return x.text || ''; }).join('\n');
+        const chunks = ((cand.groundingMetadata && cand.groundingMetadata.groundingChunks) || [])
+          .map(function (c) { return c.web && c.web.uri; }).filter(Boolean);
+        return { ok: true, text: text, uris: chunks };
+      }
+      if (/API key/i.test(msg)) return { ok: false, keyProblem: true };
+      if (code === 429 && /quota|exceeded|exhausted/i.test(msg)) return { ok: false, keyProblem: true };
+      if (isModelUnavailable_(code, msg)) { markBadModel_(chain[m]); continue; }
+      last = { ok: false, error: code + ' ' + msg };
+    }
+    return last;
+  });
+  if (!r.ok) { console.warn('候補URLを集められませんでした', r.error || ''); return []; }
+  const urls = (r.text.match(/https?:\/\/[^\s<>"'）)\]]+/g) || []).concat(r.uris);
+  const out = [];
+  urls.forEach(function (u) {
+    u = String(u).replace(/[。、.,]+$/, '');
+    if (out.indexOf(u) < 0) out.push(u);
+  });
+  return out.slice(0, 30);
+}
+
+/** 1ページを読んで保存。戻り値 { status: saved / skip-* / error, url, title, recipeId } */
+function crawlOne_(rawUrl, seen) {
+  let url = rawUrl;
+  try {
+    // 検索結果のリダイレクトURLは、行き先のURLに直す
+    if (/vertexaisearch\.cloud\.google\.com|google\.com\/url/.test(url)) {
+      const res = UrlFetchApp.fetch(url, { followRedirects: false, muteHttpExceptions: true });
+      const h = res.getHeaders();
+      url = String(h.Location || h.location || '');
+      if (!url) return { status: 'skip-redirect', url: rawUrl };
+    }
+    url = normalizeUrl_(url);
+    let key = canonicalUrl_(url);
+    if (seen[key]) return { status: 'skip-seen', url: key };
+    if (!robotsAllowed_(url)) return { status: 'skip-robots', url: key };
+
+    const res = UrlFetchApp.fetch(url, {
+      followRedirects: true, muteHttpExceptions: true,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; NokorimonoRecipeIndexer/3.0; +https://kenken6291.github.io/nokori-mono2/)',
+        'Accept': 'text/html,application/xhtml+xml;q=0.9', 'Accept-Language': 'ja'
+      }
+    });
+    if (res.getResponseCode() >= 400) return { status: 'skip-http' + res.getResponseCode(), url: key };
+    const html = res.getContentText('UTF-8');
+    if (/<meta[^>]+name=["']robots["'][^>]+content=["'][^"']*noindex/i.test(html)) return { status: 'skip-noindex', url: key };
+    const ld = findRecipeLd_(html);
+    if (!ld) return { status: 'skip-noschema', url: key };
+    const slim = slimRecipeLd_(ld);
+    const ings = slim.recipeIngredient.map(function (x) { return cleanText_(x, 80); }).filter(Boolean).slice(0, 40);
+    if (!slim.name || ings.length < 2) return { status: 'skip-thin', url: key };
+
+    const canon = (html.match(/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i) || [])[1];
+    if (canon && /^https?:\/\//.test(canon)) { url = decodeEntities_(canon); key = canonicalUrl_(url); }
+    if (seen[key] || findWebRecipe_(key)) return { status: 'skip-seen', url: key };
+
+    const recipe = normalizeRecipe_({
+      title: decodeEntities_(slim.name),
+      summary: '',
+      cookingTimeMinutes: isoMinutes_(slim.totalTime) || (isoMinutes_(slim.prepTime) + isoMinutes_(slim.cookTime)) || 0,
+      difficulty: 'ふつう',
+      servings: parseInt(String(slim.recipeYield).replace(/[^\d]/g, ''), 10) || 0,
+      genre: cleanText_(slim.recipeCuisine || slim.recipeCategory, 20),
+      ingredients: ings.map(splitIngredient_),
+      seasonings: [],
+      steps: [],
+      tips: '',
+      substitutions: []
+    });
+    if (!isoMinutes_(slim.totalTime) && !isoMinutes_(slim.prepTime) && !isoMinutes_(slim.cookTime)) recipe.cookingTimeMinutes = 0;
+    const siteName = cleanText_(metaContent_(html, 'og:site_name'), 60) || hostOf_(url);
+    const saved = saveRecipes_(WEB_USER_ID, [{
+      recipe: recipe, input: null, visibility: 'public',
+      source: { type: 'web', url: url, siteName: siteName, pageTitle: cleanText_(decodeEntities_(slim.name), 120) }
+    }]);
+    return { status: 'saved', url: key, title: recipe.title, recipeId: saved[0].id };
+  } catch (e) {
+    return { status: 'error', url: url, title: String((e && e.message) || e).slice(0, 100) };
+  }
+}
+
+function findWebRecipe_(url) {
+  const t = table_(SHEET_RECIPES);
+  const cU = t.idx.userId;
+  const cS = t.idx.sourceUrl;
+  return t.rows.some(function (r) { return String(r[cU]) === WEB_USER_ID && String(r[cS]) === url; });
+}
+
+/** 「鶏もも肉 1枚」→ { name, amount } */
+function splitIngredient_(s) {
+  s = String(s).replace(/[■□●○◆◇★☆・]/g, ' ').trim();
+  const m = s.match(/^(.+?)[\s　:：…]+((?:大さじ|小さじ|約|少々|適量|ひとつまみ|お好み|\d|１|２|３|４|５|６|７|８|９|０|½|¼|⅓|一|二|三|半).*)$/);
+  if (m) return { name: cleanText_(m[1], 40), amount: cleanText_(m[2], 30), fromFridge: true };
+  return { name: cleanText_(s, 40), amount: '', fromFridge: true };
+}
+
+function isoMinutes_(v) {
+  const m = String(v || '').match(/P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?/i);
+  if (!m) return 0;
+  return (parseInt(m[1] || 0, 10) * 1440) + (parseInt(m[2] || 0, 10) * 60) + parseInt(m[3] || 0, 10);
+}
+
+/** robots.txt（User-agent: * の Disallow / Allow）を確認する。1日キャッシュ */
+function robotsAllowed_(url) {
+  const m = String(url).match(/^(https?:\/\/[^/?#]+)(\/[^#]*)?/i);
+  if (!m) return false;
+  const origin = m[1].toLowerCase();
+  const path = m[2] || '/';
+  const cache = CacheService.getScriptCache();
+  const ck = 'robots:' + origin.slice(0, 200);
+  let rules = cache.get(ck);
+  if (rules === null) {
+    let txt = '';
+    try {
+      const res = UrlFetchApp.fetch(origin + '/robots.txt', { muteHttpExceptions: true, followRedirects: true });
+      txt = res.getResponseCode() === 200 ? res.getContentText().slice(0, 50000) : '';
+    } catch (e) { txt = ''; }
+    const list = [];
+    let applies = false;
+    txt.split(/\r?\n/).forEach(function (line) {
+      const l = line.replace(/#.*/, '').trim();
+      const kv = l.match(/^([A-Za-z-]+)\s*:\s*(.*)$/);
+      if (!kv) return;
+      const k = kv[1].toLowerCase();
+      const v = kv[2].trim();
+      if (k === 'user-agent') applies = (v === '*' || /nokorimono/i.test(v));
+      else if (applies && (k === 'disallow' || k === 'allow') && v) list.push([k, v]);
+    });
+    rules = JSON.stringify(list);
+    try { cache.put(ck, rules, 86400); } catch (e) { /* noop */ }
+  }
+  let best = null;
+  JSON.parse(rules).forEach(function (r) {
+    const pat = '^' + r[1].replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\\\$$/, '$');
+    if (new RegExp(pat).test(path) && (!best || r[1].length >= best[1].length)) best = r;
+  });
+  return !best || best[0] === 'allow';
 }
