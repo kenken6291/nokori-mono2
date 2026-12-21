@@ -1225,7 +1225,50 @@ function showDetected(items, images) {
 
 /* ========== v3.1 写真一覧とExcelでレシピの写真をまとめて登録 ========== */
 
-const PB = { photos: [], recipes: [], pairs: [], loading: false };
+const PB = { photos: [], recipes: [], pairs: [], loading: false, sel: new Set(), lastIdx: -1 };
+const PB_NUM_KEY = 'nokori.pbnumbering.v1';
+
+function pbNumbering() {
+  try { return localStorage.getItem(PB_NUM_KEY) || 'filename'; } catch (e) { return 'filename'; }
+}
+
+function photoNoText(n) { n = Number(n) || 0; return `P${n < 1000 ? String(n).padStart(3, '0') : n}`; }
+
+function sortPbPhotos() { PB.photos.sort((a, b) => (a.n || 0) - (b.n || 0)); }
+
+/** 料理名とファイル名の近さ（0〜1）。ファイル名の先頭の番号と拡張子は除いて、2文字ずつの重なりで比べる */
+function nameSimilarity(title, fileName) {
+  const norm = (t) => String(t || '').normalize('NFKC').toLowerCase()
+    .replace(/\.[a-z0-9]{2,5}$/, '').replace(/^(?:p|no\.?|#)?\s*\d{1,4}(?=\D|$)/, '')
+    .replace(/[\s_\-・、。,.()（）「」【】\[\]!！?？~〜]/g, '');
+  const a = norm(title);
+  const b = norm(fileName);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (b.includes(a) || a.includes(b)) return Math.min(a.length, b.length) >= 3 ? 0.9 : 0.5;
+  const grams = (t) => { const g = new Set(); for (let i = 0; i < t.length - 1; i++) g.add(t.slice(i, i + 2)); return g; };
+  const ga = grams(a);
+  const gb = grams(b);
+  if (!ga.size || !gb.size) return 0;
+  let hit = 0;
+  ga.forEach((x) => { if (gb.has(x)) hit++; });
+  return (2 * hit) / (ga.size + gb.size);
+}
+
+/** レシピごとに、いちばん似ている写真（0.5以上）を選ぶ */
+function autoMatchPhotos(recipes) {
+  const out = new Map();
+  recipes.forEach((r) => {
+    let best = null;
+    let score = 0;
+    PB.photos.forEach((p) => {
+      const sc = nameSimilarity(r.title, p.fileName);
+      if (sc > score) { score = sc; best = p; }
+    });
+    if (best && score >= 0.5) out.set(r.id, best.no);
+  });
+  return out;
+}
 
 function loadExcelJs() {
   if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
@@ -1245,10 +1288,29 @@ async function openPhotoBulk() {
     <section class="step-box">
       <h3><span class="step-no">1</span>写真一覧に写真を入れる</h3>
       <p class="hint">写真には P001・P002… の番号が付きます。一覧の写真は何度でも使えます（レシピにはコピーが付きます）。</p>
+      <div class="field pb-numbering">
+        <span class="field-label">番号の付け方</span>
+        <div class="segmented" role="radiogroup" aria-label="番号の付け方">
+          <label class="seg"><input type="radio" name="pbNumbering" value="filename"${pbNumbering() === 'filename' ? ' checked' : ''}><span>ファイル名の数字を使う</span></label>
+          <label class="seg"><input type="radio" name="pbNumbering" value="seq"${pbNumbering() === 'seq' ? ' checked' : ''}><span>追加した順</span></label>
+        </div>
+        <p class="hint">「ファイル名の数字」：035_ワンパン焼きそば.jpg → <strong>P035</strong>、P12_鍋.png → P012。数字が無いファイルや、その番号がもう使われているときは空いている番号になります。</p>
+      </div>
       <label class="btn btn-outline"><input type="file" accept="image/*" multiple class="sr-only" id="pb-upload"><span>写真を選んで追加</span></label>
+      <button type="button" class="btn btn-text btn-small" data-x="pb-renumber">今ある写真の番号をファイル名から付け直す</button>
       <p class="progress-line" id="pb-progress" hidden></p>
+      <div class="pb-tools" id="pb-tools">
+        <button type="button" class="btn btn-outline btn-small" data-x="pb-sel" data-v="all">すべて選ぶ</button>
+        <button type="button" class="btn btn-outline btn-small" data-x="pb-sel" data-v="used">使った写真を選ぶ</button>
+        <button type="button" class="btn btn-outline btn-small" data-x="pb-sel" data-v="invert">選択を反転</button>
+        <button type="button" class="btn btn-outline btn-small" data-x="pb-sel" data-v="none">選択を外す</button>
+      </div>
+      <p class="hint">Shift キーを押しながらチェックすると、その間の写真をまとめて選べます（スマホは写真を長押し）。</p>
       <div id="pb-photos" class="photo-grid"><p class="hint">読み込んでいます…</p></div>
-      <button type="button" class="btn btn-danger-text btn-small" data-x="pb-delete">チェックした写真を一覧から削除</button>
+      <div class="pb-delbar">
+        <span id="pb-selcount">0枚を選択中</span>
+        <button type="button" class="btn btn-danger btn-small" data-x="pb-delete" disabled>選んだ写真を一覧から削除</button>
+      </div>
     </section>
     <section class="step-box">
       <h3><span class="step-no">2</span>Excelに出力して、写真番号を書く</h3>
@@ -1256,6 +1318,7 @@ async function openPhotoBulk() {
         <label class="seg"><input type="radio" name="pbScope" value="noimage" checked><span>写真がないレシピ</span></label>
         <label class="seg"><input type="radio" name="pbScope" value="all"><span>すべてのレシピ</span></label>
       </div>
+      <label class="check"><input type="checkbox" id="pb-automatch" checked><span>ファイル名と料理名が似ている写真の番号を、写真番号の欄に自動で入れておく（Excelで確認・修正できます）</span></label>
       <p class="hint">「レシピ」シートの黄色い「写真番号」欄に、写真一覧の番号（例：P003）を選ぶか書きます。写真を外すときは「削除」と書きます。空欄のレシピは変わりません。</p>
       <button type="button" class="btn btn-primary" data-x="pb-export">Excelを出力</button>
     </section>
@@ -1264,9 +1327,12 @@ async function openPhotoBulk() {
       <label class="btn btn-outline"><input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" class="sr-only" id="pb-import"><span>Excelを選ぶ</span></label>
       <div id="pb-match"></div>
     </section>`);
+  PB.sel.clear();
+  PB.lastIdx = -1;
   try {
     const [ph, sl] = await Promise.all([api('listPhotos'), api('myShareList')]);
     PB.photos = ph.photos;
+    sortPbPhotos();
     PB.recipes = sl.recipes;
     renderPbPhotos();
   } catch (err) {
@@ -1277,11 +1343,43 @@ async function openPhotoBulk() {
 function renderPbPhotos() {
   const box = $('#pb-photos');
   if (!box) return;
-  box.innerHTML = PB.photos.length ? PB.photos.map((p) => `<div class="photo-cell">
+  box.innerHTML = PB.photos.length ? PB.photos.map((p, i) => `<div class="photo-cell" data-pb-cell="${i}">
       ${p.thumb ? `<img src="${esc(p.thumb)}" alt="${esc(p.no)}">` : '<div style="aspect-ratio:1;display:grid;place-items:center">📷</div>'}
       <span class="pno">${esc(p.no)}</span>${p.usedCount ? `<span class="pused">${p.usedCount}回</span>` : ''}
-      <label><input type="checkbox" data-pb-del="${esc(p.id)}"><span>${esc(p.fileName)}</span></label>
+      <label><input type="checkbox" data-pb-del="${esc(p.id)}" data-i="${i}"${PB.sel.has(p.id) ? ' checked' : ''}><span>${esc(p.fileName)}</span></label>
     </div>`).join('') : '<p class="hint">まだ写真がありません。</p>';
+  updatePbSel();
+}
+
+function updatePbSel() {
+  PB.sel.forEach((id) => { if (!PB.photos.some((p) => p.id === id)) PB.sel.delete(id); });
+  const c = $('#pb-selcount');
+  if (c) c.textContent = `${PB.sel.size}枚を選択中（全${PB.photos.length}枚）`;
+  const b = $('[data-x="pb-delete"]');
+  if (b) { b.disabled = !PB.sel.size; b.textContent = PB.sel.size ? `選んだ${PB.sel.size}枚を一覧から削除` : '選んだ写真を一覧から削除'; }
+  $$('[data-pb-del]').forEach((cb) => { cb.checked = PB.sel.has(cb.dataset.pbDel); });
+}
+
+function pbSelect(mode) {
+  if (mode === 'all') PB.photos.forEach((p) => PB.sel.add(p.id));
+  else if (mode === 'none') PB.sel.clear();
+  else if (mode === 'used') { PB.sel.clear(); PB.photos.filter((p) => p.usedCount > 0).forEach((p) => PB.sel.add(p.id)); }
+  else if (mode === 'invert') PB.photos.forEach((p) => (PB.sel.has(p.id) ? PB.sel.delete(p.id) : PB.sel.add(p.id)));
+  PB.lastIdx = -1;
+  updatePbSel();
+}
+
+/** チェック。Shift（スマホは長押し）でその間をまとめて */
+function pbToggle(idx, checked, range) {
+  if (range && PB.lastIdx >= 0) {
+    const [a, b] = [Math.min(PB.lastIdx, idx), Math.max(PB.lastIdx, idx)];
+    for (let i = a; i <= b; i++) { const p = PB.photos[i]; if (p) (checked ? PB.sel.add(p.id) : PB.sel.delete(p.id)); }
+  } else {
+    const p = PB.photos[idx];
+    if (p) (checked ? PB.sel.add(p.id) : PB.sel.delete(p.id));
+  }
+  PB.lastIdx = idx;
+  updatePbSel();
 }
 
 async function pbUpload(files) {
@@ -1290,6 +1388,9 @@ async function pbUpload(files) {
   const prog = $('#pb-progress');
   prog.hidden = false;
   let done = 0;
+  const conflicts = [];
+  // ファイル名の順に追加する（番号の付き方が分かりやすいように）
+  list.sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }));
   try {
     for (let i = 0; i < list.length; i += 5) {
       const chunk = list.slice(i, i + 5);
@@ -1299,27 +1400,67 @@ async function pbUpload(files) {
         photos.push({ name: f.name, image: await compressImage(f, 1280, 0.82), thumb: await compressImage(f, 200, 0.6) });
       }
       prog.textContent = `保存しています… ${done + photos.length} / ${list.length}`;
-      const d = await api('uploadPhotos', { photos });
+      const d = await api('uploadPhotos', { photos, numbering: pbNumbering() });
       PB.photos = PB.photos.concat(d.photos);
+      (d.conflicts || []).forEach((c) => conflicts.push(c));
       done += photos.length;
+      sortPbPhotos();
       renderPbPhotos();
     }
-    prog.textContent = `${done}枚を写真一覧に入れました`;
+    prog.textContent = `${done}枚を写真一覧に入れました${conflicts.length ? `（${conflicts.length}枚は番号が重なったため空いている番号にしました：${conflicts.slice(0, 5).join('、')}${conflicts.length > 5 ? ' ほか' : ''}）` : ''}`;
   } catch (err) {
     if (err.code !== 'AUTH') { prog.textContent = `${done}枚まで入れました：${err.message}`; toast(err.message, 'error'); }
   }
 }
 
-async function pbDelete() {
-  const ids = $$('[data-pb-del]:checked').map((c) => c.dataset.pbDel);
-  if (!ids.length) { toast('削除する写真にチェックを入れてください'); return; }
-  if (!confirm(`${ids.length}枚の写真を一覧から削除しますか？\n（レシピに付けた写真は消えません。削除した写真の番号は使えなくなります）`)) return;
+async function pbRenumber(btn) {
+  if (!PB.photos.length) { toast('写真一覧に写真がありません'); return; }
+  if (!confirm('今ある写真の番号を、ファイル名の先頭の数字から付け直しますか？\n（035_xx.jpg → P035。数字が無い写真は今の番号のまま、重なるときは空いている番号）\n\n※前に出力したExcelの写真番号とは合わなくなるので、Excelは出力し直してください')) return;
+  setBusy(btn, true);
   try {
-    await api('deletePhotos', { ids });
-    PB.photos = PB.photos.filter((p) => !ids.includes(p.id));
+    const d = await api('renumberPhotos', {});
+    PB.photos = d.photos;
+    PB.sel.clear();
+    PB.lastIdx = -1;
     renderPbPhotos();
-    toast(`${ids.length}枚を削除しました`);
-  } catch (err) { if (err.code !== 'AUTH') toast(err.message, 'error'); }
+    toast(`${d.changed}枚の番号を付け直しました${d.conflicts.length ? `（${d.conflicts.length}枚は重なったため別の番号）` : ''}`);
+    if (d.conflicts.length) {
+      const prog = $('#pb-progress');
+      prog.hidden = false;
+      prog.textContent = `番号が重なった写真：${d.conflicts.slice(0, 8).join('、')}${d.conflicts.length > 8 ? ' ほか' : ''}`;
+    }
+  } catch (err) {
+    if (err.code !== 'AUTH') toast(err.message, 'error');
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+async function pbDelete() {
+  const ids = [...PB.sel];
+  if (!ids.length) { toast('削除する写真にチェックを入れてください'); return; }
+  const all = ids.length === PB.photos.length;
+  if (!confirm(`${all ? '写真一覧のすべて（' : ''}${ids.length}枚${all ? '）' : 'の写真'}を一覧から削除しますか？\n（レシピに付けた写真は消えません。削除した写真の番号は使えなくなります）`)) return;
+  const btn = $('[data-x="pb-delete"]');
+  setBusy(btn, true);
+  let done = 0;
+  try {
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      btn.textContent = `削除しています… ${done} / ${ids.length}`;
+      await api('deletePhotos', { ids: chunk });
+      done += chunk.length;
+      PB.photos = PB.photos.filter((p) => !chunk.includes(p.id));
+      chunk.forEach((id) => PB.sel.delete(id));
+    }
+    toast(`${done}枚を削除しました`);
+  } catch (err) {
+    if (err.code !== 'AUTH') toast(`${done}枚まで削除しました：${err.message}`, 'error');
+  } finally {
+    setBusy(btn, false);
+    PB.lastIdx = -1;
+    renderPbPhotos();
+  }
 }
 
 async function pbExport() {
@@ -1345,7 +1486,8 @@ async function pbExport() {
       { header: '写真番号（ここに記入）', key: 'photo', width: 22 },
       { header: 'レシピID（変更しないでください）', key: 'id', width: 34 },
     ];
-    recipes.forEach((r, i) => ws.addRow({ no: i + 1, title: r.title, date: (r.date || '').slice(0, 10), has: r.hasImage ? 'あり' : 'なし', photo: '', id: r.id }));
+    const auto = $('#pb-automatch') && $('#pb-automatch').checked ? autoMatchPhotos(recipes) : new Map();
+    recipes.forEach((r, i) => ws.addRow({ no: i + 1, title: r.title, date: (r.date || '').slice(0, 10), has: r.hasImage ? 'あり' : 'なし', photo: auto.get(r.id) || '', id: r.id }));
     ws.getRow(1).eachCell((c) => { c.font = head; c.fill = headFill; c.alignment = { vertical: 'middle', wrapText: true }; });
     ws.getRow(1).height = 30;
     const lastPhotoRow = Math.max(2, PB.photos.length + 1);
@@ -1398,7 +1540,7 @@ async function pbExport() {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-    toast(`${recipes.length}件のレシピをExcelに出力しました`);
+    toast(`${recipes.length}件のレシピをExcelに出力しました${auto.size ? `（${auto.size}件に写真番号を自動で入れました）` : ''}`);
   } catch (err) {
     toast(err.message || 'Excelを作れませんでした', 'error');
   } finally {
@@ -1442,7 +1584,7 @@ async function pbImport(file) {
     ws.eachRow((row, n) => {
       if (n === 1) return;
       const id = cellText(row.getCell(colId)).trim();
-      let ph = cellText(row.getCell(colPhoto)).trim().toUpperCase().replace(/^P?(\d{1,3})$/, (m, d) => `P${d.padStart(3, '0')}`);
+      let ph = cellText(row.getCell(colPhoto)).normalize('NFKC').trim().toUpperCase().replace(/^P?0*(\d{1,4})$/, (m, d) => photoNoText(d));
       if (!id || !ph) return;
       if (/^(削除|なし|×|DELETE)$/i.test(ph)) ph = '削除';
       pairs.push({ recipeId: id, photo: ph, recipe: byId.get(id), p: byNo.get(ph) });
@@ -1498,11 +1640,47 @@ async function pbAssign(btn) {
 }
 
 function bindPhotoFeatures() {
+  // 写真のチェック：クリック（Shift でその間をまとめて）
+  document.addEventListener('click', (e) => {
+    const cb = e.target.closest('input[data-pb-del]');
+    if (!cb) return;
+    if (PB.longPressed) { e.preventDefault(); PB.longPressed = false; return; }
+    pbToggle(Number(cb.dataset.i), cb.checked, e.shiftKey);
+  });
+  // スマホ：写真を長押しすると、前にチェックした写真からここまでをまとめて選ぶ
+  let lpTimer = null;
+  document.addEventListener('pointerdown', (e) => {
+    const cell = e.target.closest('[data-pb-cell]');
+    if (!cell || e.pointerType === 'mouse') return;
+    clearTimeout(lpTimer);
+    lpTimer = setTimeout(() => {
+      PB.longPressed = true;
+      const idx = Number(cell.dataset.pbCell);
+      if (PB.lastIdx < 0) PB.lastIdx = idx;
+      pbToggle(idx, true, true);
+      if (navigator.vibrate) navigator.vibrate(30);
+      setTimeout(() => { PB.longPressed = false; }, 800);
+    }, 550);
+  });
+  ['pointerup', 'pointercancel', 'pointermove'].forEach((ev) => document.addEventListener(ev, (e) => {
+    if (ev === 'pointermove' && (Math.abs(e.movementX) + Math.abs(e.movementY) < 6)) return;
+    clearTimeout(lpTimer);
+  }));
+  // 写真をタップしても選べるように
+  document.addEventListener('click', (e) => {
+    const img = e.target.closest('[data-pb-cell] img, [data-pb-cell] .pno');
+    if (!img || PB.longPressed) return;
+    const idx = Number(img.closest('[data-pb-cell]').dataset.pbCell);
+    const p = PB.photos[idx];
+    if (p) pbToggle(idx, !PB.sel.has(p.id), e.shiftKey);
+  });
+
   document.addEventListener('change', async (e) => {
     const t = e.target;
     if (t.id === 'fridge-photo') { const f = t.files; await detectFridgePhotos(f); t.value = ''; }
     else if (t.id === 'pb-upload') { await pbUpload(t.files); t.value = ''; }
     else if (t.id === 'pb-import') { await pbImport(t.files[0]); t.value = ''; }
+    else if (t.name === 'pbNumbering') { try { localStorage.setItem(PB_NUM_KEY, t.value); } catch (err) { /* noop */ } }
   });
   document.addEventListener('click', (e) => {
     const t = e.target.closest('[data-x]');
@@ -1510,6 +1688,8 @@ function bindPhotoFeatures() {
     const x = t.dataset.x;
     if (x === 'photo-bulk') openPhotoBulk();
     else if (x === 'pb-delete') pbDelete();
+    else if (x === 'pb-sel') pbSelect(t.dataset.v);
+    else if (x === 'pb-renumber') pbRenumber(t);
     else if (x === 'pb-export') pbExport();
     else if (x === 'pb-assign') pbAssign(t);
     else if (x === 'det-all') $$('#det-form input[name="pick"]').forEach((c) => { c.checked = true; });

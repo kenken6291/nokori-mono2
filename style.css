@@ -1057,3 +1057,11 @@ body:not([data-view="auth"]) .bg-video { display: none; }
 .match-list .m-err { color: var(--danger); font-size: 0.8rem; }
 .match-list .m-ok { color: var(--ok); font-size: 0.8rem; font-weight: 700; }
 .progress-line { font-size: 0.88rem; color: var(--muted); }
+.pb-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.pb-delbar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; background: var(--surface); border-top: 2px solid var(--line); border-radius: 0 0 var(--r-md) var(--r-md); }
+.pb-delbar span { font-size: 0.85rem; font-weight: 700; }
+.btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn-danger:disabled { opacity: .45; }
+.photo-cell img { cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.pb-numbering { margin: 8px 0 10px; }
+.pb-numbering .segmented { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }

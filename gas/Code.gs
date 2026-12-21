@@ -20,7 +20,7 @@
 
 const APP_NAME = 'のこりものレシピ';
 // バージョン（app.js の APP_VERSION とそろえる。設定画面で両方を表示し、違えば警告します）
-const SERVER_VERSION = '3.1.0';
+const SERVER_VERSION = '3.2.0';
 const SERVER_BUILD_DATE = '2026-12-21';
 
 const SHEET_USERS = 'users';
@@ -195,7 +195,8 @@ function doPost(e) {
     listPhotos: listPhotos_,
     uploadPhotos: uploadPhotos_,
     deletePhotos: deletePhotos_,
-    assignPhotos: assignPhotos_
+    assignPhotos: assignPhotos_,
+    renumberPhotos: renumberPhotos_
   };
 
   const handler = routes[req.action];
@@ -3489,11 +3490,19 @@ function detectFridge_(req) {
  *   3) そのExcelを取り込むと assignPhotos でレシピに写真が付く（写真はコピーして付けるので、一覧の写真は何度でも使える）
  * ======================================================= */
 
-function photoNo_(n) { return 'P' + ('000' + n).slice(-3); }
+function photoNo_(n) { n = Math.max(0, Math.floor(Number(n) || 0)); return 'P' + (n < 1000 ? ('000' + n).slice(-3) : String(n)); }
+
+/** ファイル名の先頭の数字（例：「035_ワンパン.jpg」「P12 鍋.png」「No.7.jpg」）→ 35 / 12 / 7。無ければ 0 */
+function numberFromName_(name) {
+  if (/^\d{4}[-_.]\d{1,2}[-_.]\d{1,2}/.test(String(name || '').trim())) return 0; // 2026-12-21.jpg のような日付は番号にしない
+  const m = String(name || '').trim().match(/^(?:P|No\.?|#)?\s*0*(\d{1,4})(?=\D|$)/i);
+  const n = m ? parseInt(m[1], 10) : 0;
+  return n > 0 && n <= 9999 ? n : 0;
+}
 
 function photoItem_(o) {
   return {
-    id: String(o.id), no: photoNo_(Number(o.no) || 0), fileName: String(o.fileName || ''),
+    id: String(o.id), no: photoNo_(Number(o.no) || 0), n: Number(o.no) || 0, fileName: String(o.fileName || ''),
     thumb: String(o.thumb || ''), usedCount: Number(o.usedCount) || 0, createdAt: toIso_(o.createdAt)
   };
 }
@@ -3505,11 +3514,15 @@ function listPhotos_(req) {
   return {
     photos: t.rows.filter(function (r) { return String(r[t.idx.userId]) === uid; })
       .map(function (r) { return photoItem_(obj_(t, r)); })
-      .sort(function (a, b) { return a.no < b.no ? -1 : 1; })
+      .sort(function (a, b) { return a.n - b.n; })
   };
 }
 
-/** photos: [{ name, image(dataURL), thumb(dataURL・小さい) }]（1回10枚まで） */
+/**
+ * photos: [{ name, image(dataURL), thumb(dataURL・小さい) }]（1回10枚まで）
+ * numbering: 'filename'（ファイル名の先頭の数字を番号にする。035_xx.jpg → P035） / 'seq'（追加した順）
+ *   ファイル名に数字が無いとき・その番号がもう使われているときは、空いている次の番号にする
+ */
 function uploadPhotos_(req) {
   const s = requireUser_(req);
   const uid = String(s.user.id);
@@ -3522,7 +3535,11 @@ function uploadPhotos_(req) {
     const mine = t.rows.filter(function (r) { return String(r[t.idx.userId]) === uid; });
     if (mine.length + list.length > MAX_PHOTOS_PER_USER) fail_('写真一覧は' + MAX_PHOTOS_PER_USER + '枚までです。使い終わった写真を削除してください');
     let maxNo = 0;
-    mine.forEach(function (r) { maxNo = Math.max(maxNo, Number(r[t.idx.no]) || 0); });
+    const used = {};
+    mine.forEach(function (r) { const n = Number(r[t.idx.no]) || 0; used[n] = true; maxNo = Math.max(maxNo, n); });
+    const byName = req.numbering === 'filename';
+    const nextFree = function () { let n = maxNo + 1; while (used[n]) n++; return n; };
+    const conflicts = [];
     const folder = subFolder_('photos');
     const now = nowIso_();
     const rows = list.map(function (p) {
@@ -3530,14 +3547,70 @@ function uploadPhotos_(req) {
       const name = cleanText_(p.name, 80) || ('photo.' + img.ext);
       const file = folder.createFile(Utilities.newBlob(img.bytes, img.mime, uid + '_' + Date.now() + '_' + name));
       const thumb = /^data:image\/(jpeg|png|webp);base64,/.test(String(p.thumb || '')) && String(p.thumb).length < 45000 ? String(p.thumb) : '';
-      maxNo++;
+      let no = byName ? numberFromName_(name) : 0;
+      if (byName && no && used[no]) { conflicts.push(name + '（' + photoNo_(no) + ' は使用中）'); no = 0; }
+      if (!no) no = nextFree();
+      used[no] = true;
+      maxNo = Math.max(maxNo, no);
       return {
-        id: 'ph_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20), userId: uid, no: maxNo,
+        id: 'ph_' + Utilities.getUuid().replace(/-/g, '').slice(0, 20), userId: uid, no: no,
         fileName: name, fileId: file.getId(), thumb: thumb, usedCount: 0, createdAt: now
       };
     });
     appendRows_(t, rows);
-    return { photos: rows.map(photoItem_) };
+    return { photos: rows.map(photoItem_), conflicts: conflicts };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * 今ある写真の番号を、ファイル名の先頭の数字から付け直す
+ *   数字があって重ならないもの → その番号（035_xx.jpg → P035）
+ *   数字が無い・重なるもの → 使われていない番号を小さい順に（keepOthers=true なら今の番号のまま、空いていれば）
+ */
+function renumberPhotos_(req) {
+  const s = requireUser_(req);
+  const uid = String(s.user.id);
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const t = table_(SHEET_PHOTOS);
+    const mineIdx = [];
+    t.rows.forEach(function (r, i) { if (String(r[t.idx.userId]) === uid) mineIdx.push(i); });
+    if (!mineIdx.length) fail_('写真一覧に写真がありません');
+    mineIdx.sort(function (a, b) { return (Number(t.rows[a][t.idx.no]) || 0) - (Number(t.rows[b][t.idx.no]) || 0); });
+    const used = {};
+    const assign = {};
+    const rest = [];
+    mineIdx.forEach(function (i) {
+      const n = numberFromName_(t.rows[i][t.idx.fileName]);
+      if (n && !used[n]) { used[n] = true; assign[i] = n; } else rest.push(i);
+    });
+    const conflicts = [];
+    rest.forEach(function (i) {
+      const cur = Number(t.rows[i][t.idx.no]) || 0;
+      const fromName = numberFromName_(t.rows[i][t.idx.fileName]);
+      if (fromName) conflicts.push(String(t.rows[i][t.idx.fileName]) + '（' + photoNo_(fromName) + ' が重複）');
+      if (req.keepOthers !== false && cur && !used[cur]) { used[cur] = true; assign[i] = cur; return; }
+      let n = 1;
+      while (used[n]) n++;
+      used[n] = true;
+      assign[i] = n;
+    });
+    let changed = 0;
+    mineIdx.forEach(function (i) {
+      if ((Number(t.rows[i][t.idx.no]) || 0) !== assign[i]) { t.rows[i][t.idx.no] = assign[i]; changed++; }
+    });
+    if (changed) {
+      const width = t.headers.length;
+      t.sh.getRange(2, 1, t.rows.length, width).setValues(t.rows.map(function (r) {
+        const row = r.slice(0, width);
+        while (row.length < width) row.push('');
+        return row;
+      }));
+    }
+    return { changed: changed, conflicts: conflicts, photos: listPhotos_(req).photos };
   } finally {
     lock.releaseLock();
   }
@@ -3547,19 +3620,38 @@ function deletePhotos_(req) {
   const s = requireUser_(req);
   const uid = String(s.user.id);
   const ids = cleanList_(req.ids, 300, 60);
+  if (!ids.length) fail_('削除する写真を選んでください');
+  const want = {};
+  ids.forEach(function (id) { want[id] = true; });
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
     const t = table_(SHEET_PHOTOS);
-    const del = [];
-    t.rows.forEach(function (r, i) {
-      if (String(r[t.idx.userId]) === uid && ids.indexOf(String(r[t.idx.id])) >= 0) del.push(i);
+    const keep = [];
+    let deleted = 0;
+    t.rows.forEach(function (r) {
+      if (String(r[t.idx.userId]) === uid && want[String(r[t.idx.id])]) {
+        trashFile_(r[t.idx.fileId]); // レシピに付けた写真はコピーなので消えない
+        deleted++;
+      } else {
+        keep.push(r);
+      }
     });
-    del.reverse().forEach(function (i) {
-      trashFile_(t.rows[i][t.idx.fileId]); // レシピに付けた写真はコピーなので消えない
-      t.sh.deleteRow(i + 2);
-    });
-    return { deleted: del.length };
+    if (deleted) {
+      // 1行ずつ deleteRow すると遅いので、残す行をまとめて書き直す
+      const width = t.headers.length;
+      const n = t.rows.length;
+      if (keep.length) {
+        t.sh.getRange(2, 1, keep.length, width).setValues(keep.map(function (r) {
+          const row = r.slice(0, width);
+          while (row.length < width) row.push('');
+          return row;
+        }));
+      }
+      if (n > keep.length) t.sh.getRange(keep.length + 2, 1, n - keep.length, width).clearContent();
+      t.rows = keep;
+    }
+    return { deleted: deleted };
   } finally {
     lock.releaseLock();
   }
@@ -3593,7 +3685,7 @@ function assignPhotos_(req) {
     const t = table_(SHEET_RECIPES);
     pairs.forEach(function (p) {
       const rid = cleanText_(p.recipeId, 60);
-      let key = String(p.photo || '').trim().toUpperCase().replace(/^P?(\d{1,3})$/, function (m, d) { return photoNo_(Number(d)); });
+      let key = String(p.photo || '').trim().toUpperCase().replace(/^P?(\d{1,4})$/, function (m, d) { return photoNo_(Number(d)); });
       const res = { recipeId: rid, photo: String(p.photo || ''), ok: false };
       results.push(res);
       if (Date.now() - started > 300000) { res.error = '時間切れ（もう一度取り込んでください）'; return; }
